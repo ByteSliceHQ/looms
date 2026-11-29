@@ -10,7 +10,12 @@ import {
 } from '@looms/core'
 
 import { channelMatches, type BoardEvent } from './board'
-import { SwarmStartSchema, type SwarmDefinition, type SwarmMember } from './definitions'
+import {
+  DEFAULT_ACTIVATION_RETRIES,
+  SwarmStartSchema,
+  type SwarmDefinition,
+  type SwarmMember,
+} from './definitions'
 import { activateEffect, pullEffect } from './effects'
 import { swarmModule } from './scope'
 
@@ -26,6 +31,10 @@ export interface SwarmMemberState {
   readonly batch: readonly BoardEvent[] | null
   /** The member's run in progress. */
   readonly runId: string | null
+  /** The events the run in progress was woken for, delivered again if it fails. */
+  readonly delivered: readonly BoardEvent[]
+  /** Runs that have failed in a row over the same events. */
+  readonly failures: number
   /** The member is not woken again before this time. Set when a run of a resting member ends. */
   readonly restUntil: number | null
   /** Events that overflowed the inbox. */
@@ -69,6 +78,8 @@ const EMPTY_MEMBER: SwarmMemberState = {
   inbox: [],
   batch: null,
   runId: null,
+  delivered: [],
+  failures: 0,
   restUntil: null,
   dropped: 0,
   lastError: null,
@@ -135,6 +146,34 @@ function deliver(
   })
 
   return { ...state.members, ...Object.fromEntries(woken) }
+}
+
+/**
+ * A member whose run has ended. A run that failed did not deal with what it was woken for, so
+ * those events go back to the front of its inbox and wake it again, up to `retries` times in a
+ * row. After that they are dropped and counted, and the member waits for something new.
+ */
+function settled(member: SwarmMemberState, failed: boolean, retries: number): SwarmMemberState {
+  const { delivered, failures } = member
+
+  if (!failed || delivered.length === 0) {
+    return { ...member, delivered: [], failures: 0 }
+  }
+
+  if (failures >= retries) {
+    return { ...member, delivered: [], failures: 0, dropped: member.dropped + delivered.length }
+  }
+
+  const inbox = [...delivered, ...member.inbox]
+  const overflow = Math.max(0, inbox.length - INBOX_LIMIT)
+
+  return {
+    ...member,
+    delivered: [],
+    failures: failures + 1,
+    inbox: inbox.slice(overflow),
+    dropped: member.dropped + overflow,
+  }
 }
 
 /** Whether the member is idle with board activity it has not been woken for. */
@@ -339,7 +378,7 @@ export function createSwarmThread(
                 ...member,
                 batch: null,
                 runId: event.payload.runId,
-                lastError: null,
+                delivered: member.batch ?? [],
               },
             },
           }
@@ -356,9 +395,11 @@ export function createSwarmThread(
 
           const [name, member] = entry
 
-          const rest = definitions
+          const defined = definitions
             .get(state.definitionName, state.definitionVersion)
-            ?.members.find((item) => item.name === name)?.restMs
+            ?.members.find((item) => item.name === name)
+
+          const rest = defined?.restMs
 
           // The member most likely wrote to the board, so read it again before going idle.
           return cutBatches(
@@ -368,7 +409,11 @@ export function createSwarmThread(
                 members: {
                   ...state.members,
                   [name]: {
-                    ...member,
+                    ...settled(
+                      member,
+                      event.payload.status === 'failed' && !state.stopped,
+                      defined?.retries ?? DEFAULT_ACTIVATION_RETRIES,
+                    ),
                     runId: null,
                     restUntil: rest === undefined ? null : event.ts + rest,
                     lastError: event.payload.error,
@@ -526,6 +571,10 @@ export function createSwarmThread(
                 activation: member.activations,
                 generation: state.generation,
                 events: member.batch,
+                retry:
+                  member.failures > 0
+                    ? { attempt: member.failures, error: member.lastError }
+                    : undefined,
               },
               activationTag(state.generation, name, member.activations),
             ),

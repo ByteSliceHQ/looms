@@ -46,7 +46,17 @@ export interface SwarmMember {
    * at most one run per `restMs`. Without it the member is woken as soon as it is idle.
    */
   readonly restMs?: number
+  /**
+   * How many times in a row the member is woken again for the same board activity after its run
+   * failed, such as one that reached its agent's turn limit. The next run is told why the last
+   * one ended. After that many the activity is dropped and counted, and the member waits for
+   * something new. Defaults to `DEFAULT_ACTIVATION_RETRIES`; 0 never wakes it again.
+   */
+  readonly retries?: number
 }
+
+/** How often a member whose run failed is woken again for the same activity, unless it says. */
+export const DEFAULT_ACTIVATION_RETRIES = 2
 
 export interface SwarmDefinition<TName extends string = string> extends DefinitionRef {
   readonly kind: 'swarm'
@@ -91,6 +101,13 @@ export function defineSwarm<TName extends string>(def: {
 
     if (member.restMs !== undefined && !(member.restMs > 0)) {
       throw new Error(`Swarm member "${member.name}" has a restMs that is not above zero`)
+    }
+
+    if (
+      member.retries !== undefined &&
+      !(Number.isInteger(member.retries) && member.retries >= 0)
+    ) {
+      throw new Error(`Swarm member "${member.name}" has retries that are not a whole number`)
     }
   }
 

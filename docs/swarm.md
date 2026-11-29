@@ -160,6 +160,16 @@ A member with `restMs` is not woken again until that long after its last run end
 { name: 'triage', agent: triage, channels: ['support/'], restMs: 60_000 }
 ```
 
+### Failed runs
+
+A member run that fails, such as one that reaches its agent's `maxTurns`, did not deal with what it was woken for. The swarm delivers those events to the member again, after its `restMs` when it has one. The new run's prompt says the last run ended early and why. What that run already wrote to the board and did with its tools still stands, so the member checks what is done and does what is left.
+
+`retries` is how many times in a row this happens for the same activity. It defaults to 2, and `0` never wakes the member again. After that many the activity is dropped and counted, `swarmStatus` shows the member's `lastError`, and the member waits for something new. A cancelled run is not delivered again.
+
+```ts
+{ name: 'triage', agent: triage, channels: ['support/'], retries: 1 }
+```
+
 ## Pause, stop and restart
 
 A swarm's run stays open for as long as the swarm exists, so a host can keep one run id per tenant for good. Four signals change what it does:

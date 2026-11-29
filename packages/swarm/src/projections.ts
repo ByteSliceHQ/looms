@@ -11,6 +11,9 @@ const RECENT_LIMIT = 20
  * - `active`: its run is in progress.
  * - `failed`: its latest activation could not start (see `lastError`). The swarm goes on, and the
  *   member is woken again by what reaches the board next.
+ *
+ * A run that failed leaves the member `idle` with `lastError` set, or `active` again when the
+ * swarm delivers the same activity to it once more (a member's `retries`).
  */
 export const SwarmMemberStatusSchema = Schema.Struct({
   status: Schema.Union([
