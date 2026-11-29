@@ -18,7 +18,7 @@ export type StoreObservation =
       readonly type: 'store.connection'
       readonly runId: string
       readonly at: number
-      readonly status: 'connecting' | 'live' | 'reconnecting'
+      readonly status: 'connecting' | 'live' | 'reconnecting' | 'unauthorized'
     }
   | {
       /** The host answered a commit. */

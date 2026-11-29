@@ -29,7 +29,11 @@ export type { CoalesceOption } from './notify'
 /** Fired after the store version bumps. Re-read via `events()` / `getState()` / `query`. */
 export type StoreListener = () => void
 
-export type LoomsConnectionStatus = 'connecting' | 'live' | 'reconnecting'
+/**
+ * `unauthorized` is a refusal that repeats however often it is sent: the host answered 401, so the
+ * store stopped following the run until something subscribes again.
+ */
+export type LoomsConnectionStatus = 'connecting' | 'live' | 'reconnecting' | 'unauthorized'
 
 /**
  * Sequence numbers at or above this belong to events the store is showing before the host has
@@ -103,6 +107,12 @@ export interface LoomsClientStoreOptions {
   endpoint: string
   /** Backoff between reconnects. The delay stays fixed, matching the SSE client. */
   reconnectDelayMs?: number
+  /**
+   * Called once when the host refuses a request that reads the log with 401, which a retry cannot
+   * change. The store stops following the run and shows `unauthorized` until something subscribes
+   * to it again, so this is where a host asks the person to sign in.
+   */
+  onUnauthorized?: () => void
   /**
    * Makes every HTTP request the store sends, so a host can add what its backend authenticates
    * by. With one, the live stream is read through it too, in place of `EventSource`, which
@@ -254,6 +264,7 @@ export function createLoomsStore(options: LoomsClientStoreOptions): LoomsClientS
   let disposed = false
   let live = false
   let liveStarted = false
+  let refused = false
   let liveAbort: AbortController | undefined
   let eventSource: EventSource | undefined
   let socket: { close(code?: number, reason?: string): void } | undefined
@@ -354,7 +365,8 @@ export function createLoomsStore(options: LoomsClientStoreOptions): LoomsClientS
   })
 
   const setStatus = (next: LoomsConnectionStatus) => {
-    if (status === next) {
+    // A refused log stays refused: nothing the store does on its own can put the session back.
+    if (status === next || (refused && next !== 'unauthorized')) {
       return
     }
 
@@ -556,6 +568,11 @@ export function createLoomsStore(options: LoomsClientStoreOptions): LoomsClientS
         return undefined
       }
 
+      if (res.status === 401) {
+        markUnauthorized()
+        return undefined
+      }
+
       const text = yield* Effect.promise(() => res.text())
 
       if (text.includes('out of range') || text.includes('Range not satisfiable')) {
@@ -576,6 +593,11 @@ export function createLoomsStore(options: LoomsClientStoreOptions): LoomsClientS
     const pulledEvents = 'events' in body && Array.isArray(body.events) ? body.events : []
 
     applyBatch(pulledEvents.map((raw) => decodeLoomsEvent(raw, options.storeId, ids)))
+
+    if (refused) {
+      resume()
+    }
+
     return undefined
   }).pipe(
     Effect.catchIf(
@@ -605,7 +627,7 @@ export function createLoomsStore(options: LoomsClientStoreOptions): LoomsClientS
   }
 
   const scheduleReconnect = (start: () => void) => {
-    if (disposed || !liveStarted || reconnectFiber !== undefined) {
+    if (disposed || refused || !liveStarted || reconnectFiber !== undefined) {
       return
     }
 
@@ -614,7 +636,7 @@ export function createLoomsStore(options: LoomsClientStoreOptions): LoomsClientS
         yield* Effect.sleep(reconnectDelayMs)
         reconnectFiber = undefined
 
-        if (disposed || !liveStarted) {
+        if (disposed || refused || !liveStarted) {
           return
         }
 
@@ -623,7 +645,7 @@ export function createLoomsStore(options: LoomsClientStoreOptions): LoomsClientS
           catch: (cause) => new LoomsStoreError('Event resync failed', cause),
         }).pipe(Effect.ignore)
 
-        if (!disposed && liveStarted) {
+        if (!disposed && !refused && liveStarted) {
           start()
         }
       }),
@@ -688,7 +710,7 @@ export function createLoomsStore(options: LoomsClientStoreOptions): LoomsClientS
 
     const run = Effect.gen(function* () {
       while (true) {
-        if (disposed) {
+        if (disposed || refused) {
           return
         }
 
@@ -706,6 +728,11 @@ export function createLoomsStore(options: LoomsClientStoreOptions): LoomsClientS
           })
 
           const body = res.body
+
+          if (res.status === 401) {
+            markUnauthorized()
+            return yield* new LoomsStoreError('Event stream refused: 401')
+          }
 
           if (!res.ok || !body) {
             return yield* new LoomsStoreError(
@@ -732,6 +759,10 @@ export function createLoomsStore(options: LoomsClientStoreOptions): LoomsClientS
         )
 
         live = false
+
+        if (refused) {
+          return
+        }
 
         if (!disposed) {
           yield* Effect.sleep(reconnectDelayMs)
@@ -783,7 +814,7 @@ export function createLoomsStore(options: LoomsClientStoreOptions): LoomsClientS
         socket = undefined
       }
 
-      if (!disposed && liveStarted) {
+      if (!disposed && !refused && liveStarted) {
         setStatus('reconnecting')
 
         scheduleReconnect(() => {
@@ -831,6 +862,37 @@ export function createLoomsStore(options: LoomsClientStoreOptions): LoomsClientS
     socket = undefined
     liveAbort?.abort()
     liveAbort = undefined
+  }
+
+  /**
+   * The host answered 401, which it answers again however often it is asked. Stop the timer and
+   * the socket, and tell the host so it can ask the person to sign in.
+   */
+  const markUnauthorized = () => {
+    if (refused) {
+      return
+    }
+
+    refused = true
+    setStatus('unauthorized')
+    stopLive()
+
+    try {
+      options.onUnauthorized?.()
+    } catch {
+      // A host's sign-in prompt must not break the store it was told about.
+    }
+  }
+
+  /** Follows the run again, which is what a listener that comes back after a sign-in does. */
+  const resume = () => {
+    if (!refused) {
+      return
+    }
+
+    refused = false
+    setStatus('connecting')
+    startLive()
   }
 
   /** Starts following the run, after first loading whatever the device kept of it. */
@@ -908,7 +970,9 @@ export function createLoomsStore(options: LoomsClientStoreOptions): LoomsClientS
       listeners.add(listener)
       listener()
 
-      if (disposed) {
+      if (refused) {
+        resume()
+      } else if (disposed) {
         begin()
       }
 

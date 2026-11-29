@@ -65,6 +65,8 @@ export interface LoomsProviderProps {
   grant?: RunGrantSource
   /** The id format run stores draw from. See `LoomsClientStoreOptions.ids`. */
   ids?: LoomsIds
+  /** Told once when the host refuses the log with 401. See `LoomsClientStoreOptions.onUnauthorized`. */
+  onUnauthorized?: () => void
 }
 
 /** What gives a run's current read grant, or undefined when it has none. */
@@ -76,6 +78,8 @@ interface StoreReach {
   readonly webSocket?: SubscriptionSocketConstructor
   readonly grant?: RunGrantSource
   readonly ids?: LoomsIds
+  /** See `LoomsClientStoreOptions.onUnauthorized`. */
+  readonly onUnauthorized?: () => void
 }
 
 interface ProviderContextValue extends StoreReach {
@@ -163,6 +167,7 @@ function peekStore(runId: string, identity: StoreIdentity): LoomsClientStore {
     webSocket: identity.webSocket,
     grant: identity.grant === undefined ? undefined : () => identity.grant?.(runId),
     ids: identity.ids,
+    onUnauthorized: identity.onUnauthorized,
   })
 
   const retainMs = Math.max(0, identity.retainMs ?? DEFAULT_RETAIN_MS)
@@ -223,6 +228,7 @@ export function LoomsProvider({
   webSocket,
   grant,
   ids,
+  onUnauthorized,
 }: LoomsProviderProps) {
   const value = useMemo(
     () => ({
@@ -236,8 +242,21 @@ export function LoomsProvider({
       webSocket,
       grant,
       ids,
+      onUnauthorized,
     }),
-    [endpoint, coalesce, transport, retainMs, cache, observer, fetch, webSocket, grant, ids],
+    [
+      endpoint,
+      coalesce,
+      transport,
+      retainMs,
+      cache,
+      observer,
+      fetch,
+      webSocket,
+      grant,
+      ids,
+      onUnauthorized,
+    ],
   )
 
   return createElement(LoomsContext.Provider, { value, children })
@@ -267,6 +286,8 @@ export interface RunStoreOptions extends UseRunStoreOptions {
   webSocket?: SubscriptionSocketConstructor
   /** The read grant for a run. See `LoomsClientStoreOptions.grant`. */
   grant?: RunGrantSource
+  /** Told once when the host refuses the log with 401. See `LoomsClientStoreOptions.onUnauthorized`. */
+  onUnauthorized?: () => void
   /** The id format the store draws from. See `LoomsClientStoreOptions.ids`. */
   ids?: LoomsIds
   /** Keeps the run's durable events on the device. See `indexedDbEventCache`. */
@@ -378,6 +399,7 @@ export function useRunStore(runId: string, options?: UseRunStoreOptions): LoomsC
     webSocket: context.webSocket,
     grant: context.grant,
     ids: context.ids,
+    onUnauthorized: context.onUnauthorized,
   }
 
   const store = peekStore(runId, identity)
