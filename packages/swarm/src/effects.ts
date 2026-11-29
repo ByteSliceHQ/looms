@@ -42,6 +42,10 @@ const ActivateInputSchema = Schema.Struct({
   /** Absent on activations decided before generations, which belong to the first. */
   generation: Schema.optional(Schema.Finite),
   events: Schema.Array(BoardEventSchema),
+  /** Set when the member's last run failed over these same events. */
+  retry: Schema.optional(
+    Schema.Struct({ attempt: Schema.Finite, error: Schema.NullOr(Schema.String) }),
+  ),
 })
 
 export const pullEffect = swarmModule.effect({
@@ -150,7 +154,7 @@ export const activateEffect = swarmModule.effect({
       const attachments = activationAttachments(input.events)
 
       const activation: Activation = {
-        prompt: activationPrompt(definition, member, input.events),
+        prompt: activationPrompt(definition, member, input.events, input.retry),
         attachments: attachments.length > 0 ? attachments : undefined,
         swarm: {
           name: definition.name,

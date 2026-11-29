@@ -70,6 +70,7 @@ export function activationPrompt(
   definition: SwarmDefinition,
   member: SwarmMember,
   events: readonly BoardEvent[],
+  retry?: { readonly attempt: number; readonly error: string | null },
 ): string {
   const others = definition.members
     .filter((other) => other.name !== member.name)
@@ -82,6 +83,9 @@ export function activationPrompt(
     `Messages and tasks can carry files such as screenshots and recordings. The files on the activity below are attached to this message, up to ${ACTIVATION_ATTACHMENT_LIMIT} of them. Call board_view to look at the files on any other message. To share a file, pass its reference in \`attachments\` when you post, reply, or create a task.`,
     definition.instructions,
     others.length > 0 ? `Other members:\n${others.join('\n')}` : undefined,
+    retry === undefined
+      ? undefined
+      : `Your last run was woken for this same activity and ended before it finished${retry.error ? `: ${clip(retry.error)}` : ''}. What it wrote to the board and did with its tools still stands. Check what is already done, do what is left, and do the most important of it first.`,
     `New on the board for you, oldest first:\n${events.map((event) => describeEvent(event, member.name)).join('\n')}`,
     'Deal with this activity, then end your turn. You will be woken again when the board has something new for you.',
   ]
