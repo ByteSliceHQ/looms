@@ -124,7 +124,7 @@ export const conversation = agentModule.projection({
   },
 })
 
-/** Whether the run's root agent or session has a turn in progress that `stopAgentTurn` can end. */
+/** Whether the run's root agent or inbox has a turn in progress that `stopAgentTurn` can end. */
 export const turnActivity = agentModule.projection({
   name: 'turnActivity',
   shape: TurnActivitySchema,
@@ -143,7 +143,7 @@ export const turnActivity = agentModule.projection({
         return { ...state, active: event.payload.kind === 'agent' }
       case 'agent.message.received':
       case 'agent.tool_call.requested':
-      case 'agent.session.turn.started':
+      case 'agent.inbox.turn.started':
         return { ...state, active: true }
       case 'agent.steered':
         return event.payload.interrupt === true ? { ...state, active: true } : state
@@ -154,8 +154,7 @@ export const turnActivity = agentModule.projection({
       case 'runtime.thread.cancelled':
         return { ...state, active: false }
       case 'runtime.wait.satisfied':
-        return Predicate.isObject(event.payload.tag) &&
-          event.payload.tag.kind === 'agent-session-turn'
+        return Predicate.isObject(event.payload.tag) && event.payload.tag.kind === 'inbox-turn'
           ? { ...state, active: false }
           : state
       default:
