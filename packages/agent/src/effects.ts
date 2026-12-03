@@ -80,9 +80,10 @@ function findTool(tools: ToolLike[], name: string): ToolLike | undefined {
 
 /**
  * The run attribute that carries how deep in a chain of agents a run started by a tool is, so the
- * subagent depth limit holds across runs as `agent.lineage` holds it across threads.
+ * subagent depth limit holds across runs as `agent.lineage` holds it across threads. A host that
+ * declares its run attributes must declare this one for run tools to launch.
  */
-export const AGENT_DEPTH_ATTRIBUTE = 'looms.agentDepth'
+export const AGENT_DEPTH_ATTRIBUTE = 'agentDepth'
 
 /** The depth a run's attributes carry, or 0. */
 export function depthFromAttributes(attributes: { readonly [key: string]: string }): number {
