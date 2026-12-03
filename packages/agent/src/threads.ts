@@ -44,6 +44,9 @@ function wakeIfIdle(state: Pick<AgentState, 'pendingToolCalls'>): boolean {
   return state.pendingToolCalls.length === 0
 }
 
+/** The tag of the launch a tool call's run starts under: this, then the call's id. */
+const LAUNCH_TAG = 'launch_'
+
 /** `ids` plus `id`, when there is one and it is not already there. */
 function awaiting(ids: readonly string[] | undefined, id: string | undefined): string[] {
   const held = ids ?? []
@@ -378,6 +381,8 @@ export const agentThread = agentModule.thread<AgentState>({
           childRunId,
         } = event.payload
 
+        const toolName = state.executingToolCalls.find((item) => item.id === toolCallId)?.name
+
         return {
           ...state,
           executingToolCalls: state.executingToolCalls.filter((item) => item.id !== toolCallId),
@@ -393,6 +398,7 @@ export const agentThread = agentModule.thread<AgentState>({
               input: input ?? null,
               depth: depth ?? state.depth + 1,
               childRunId: event.payload.execution === 'run' ? childRunId : undefined,
+              toolName,
             },
           ],
         }
@@ -458,6 +464,38 @@ export const agentThread = agentModule.thread<AgentState>({
         const parsed = event.effectId ? parseEffectId(event.effectId) : null
         const tag = parsed?.tag
         const causingKey = parsed?.causingSeq !== undefined ? String(parsed.causingSeq) : ''
+
+        // A run a tool launched could not start: that call's result is the reason.
+        const launched =
+          tag !== undefined && tag.startsWith(LAUNCH_TAG)
+            ? state.pendingSpawns.find((item) => item.toolCallId === tag.slice(LAUNCH_TAG.length))
+            : undefined
+
+        if (launched !== undefined) {
+          return {
+            ...state,
+            pendingSpawns: state.pendingSpawns.filter(
+              (item) => item.toolCallId !== launched.toolCallId,
+            ),
+            pendingEmits: [
+              ...state.pendingEmits.filter((item) => item.id !== `res_${launched.toolCallId}`),
+              {
+                id: `res_${launched.toolCallId}`,
+                event: {
+                  type: 'agent.tool.result',
+                  payload: {
+                    turn: state.turn,
+                    toolCallId: launched.toolCallId,
+                    name: launched.toolName ?? launched.definitionName,
+                    result: null,
+                    error,
+                  },
+                  threadId: ctx.threadId,
+                },
+              },
+            ],
+          }
+        }
 
         const pending =
           (tag ? state.pendingEffectTools?.[tag] : undefined) ??
@@ -602,7 +640,10 @@ export const agentThread = agentModule.thread<AgentState>({
 
     for (const spawnReq of state.pendingSpawns) {
       const waitId = createWaitId(ctx.threadId, `spawn_${spawnReq.childThreadId}`)
-      const tag = { toolCallId: spawnReq.toolCallId, name: spawnReq.definitionName }
+      const tag = {
+        toolCallId: spawnReq.toolCallId,
+        name: spawnReq.toolName ?? spawnReq.definitionName,
+      }
 
       // A run of its own: launched under its derived id, with the chain's depth in its
       // attributes, and answered by `runtime.child.settled` when it ends.
@@ -617,7 +658,7 @@ export const agentThread = agentModule.thread<AgentState>({
             attributes: {
               [AGENT_DEPTH_ATTRIBUTE]: String(spawnReq.depth ?? state.depth + 1),
             },
-            tag: `launch_${spawnReq.toolCallId}`,
+            tag: `${LAUNCH_TAG}${spawnReq.toolCallId}`,
           }),
           wait({
             waitId,

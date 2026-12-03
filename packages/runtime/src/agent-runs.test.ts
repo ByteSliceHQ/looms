@@ -414,7 +414,11 @@ describe('run tools', () => {
     const expected = childRunIdFor(typeIds, runId, 'call_1')
 
     expect(spawn).toMatchObject({ execution: 'run', childRunId: expected })
-    expect(payloadOf(of(events, 'agent.tool.result')[0])).toMatchObject({ result: 4, error: null })
+    expect(payloadOf(of(events, 'agent.tool.result')[0])).toMatchObject({
+      name: 'double',
+      result: 4,
+      error: null,
+    })
 
     const child = await looms.getRun(expected)
     expect(child.status).toBe('completed')
@@ -423,6 +427,31 @@ describe('run tools', () => {
     expect(child.startIdentity?.attributes).toEqual({
       tenant: 'acme',
       [AGENT_DEPTH_ATTRIBUTE]: '1',
+    })
+
+    await looms.stop()
+  })
+
+  test('a run its tool cannot start answers the call with why, and the agent goes on', async () => {
+    const runner = defineAgent({
+      name: 'missing-runner',
+      instructions: 'x',
+      conversational: true,
+      tools: [asRunTool({ name: 'double', child: { kind: 'workflow', name: 'not-registered' } })],
+    })
+
+    const { llm } = scripted({ tool: 'double' })
+    const looms = createLooms({ modules: [agent({ definitions: [runner], llm })] })
+    const { runId } = await looms.start(runner, 'use the tool')
+
+    await waitFor(async () => of(await looms.getEvents(runId), 'agent.reply').length === 1)
+
+    const events = await looms.getEvents(runId)
+    expect((await looms.getRun(runId)).status).toBe('running')
+    expect(payloadOf(of(events, 'agent.tool.result')[0])).toMatchObject({
+      name: 'double',
+      result: null,
+      error: expect.stringContaining('not-registered'),
     })
 
     await looms.stop()

@@ -15,6 +15,7 @@ Agents that a host can run as durable, streamed conversations, with tools that s
 - **Rendering.** `agentConversationFold` (and `foldAgentConversation` for a list of events) folds one agent thread into what a page shows: messages, streamed text, tool calls with progress, result and child run, replies, usage. `useAgentConversation` is at the new `@swirls/looms/agent/react`.
 - **Workflows.** `ctx.spawn(child, input, { execution: 'run' })` runs one child as a run of its own, whatever the workflow's `childExecution`.
 - **Durable Object host.** `durableObjectScheduleHost` also answers a run's `status` and a registered `projection`, for a Worker that reads runs it does not hold.
+- **A refused launch fails its effect.** A `launch` the child run refuses (an unknown definition, an undeclared attribute) is now a `runtime.effect.failed` for the thread that asked instead of an error that ended its wake. An agent answers the tool call that launched it with the reason.
 - **Launch attributes.** `launch({ attributes })` lays attributes over those the child run inherits.
 
 **Breaking:**

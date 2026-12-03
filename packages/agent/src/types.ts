@@ -153,6 +153,8 @@ export interface AgentPendingSpawn {
   readonly depth?: number
   /** Set when the child is a run of its own, launched under this id. */
   readonly childRunId?: string
+  /** The tool the model called, which names the result. Absent in older snapshots. */
+  readonly toolName?: string
 }
 
 export interface AgentPendingEffects {
