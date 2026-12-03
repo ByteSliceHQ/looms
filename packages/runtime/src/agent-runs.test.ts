@@ -130,6 +130,15 @@ describe('agent replies', () => {
     await looms.stop()
   })
 
+  test('an agent with text output completes with the reply text', async () => {
+    const texty = defineAgent({ name: 'texty', instructions: 'x', outputText: true })
+    const looms = createLooms({ modules: [agent({ definitions: [texty] })] })
+    const { state } = await looms.start(texty, 'hello')
+
+    expect(rootOutput(state)).toBe('hello')
+    await looms.stop()
+  })
+
   test('a non-conversational agent replies before its thread completes', async () => {
     const once = defineAgent({ name: 'reply-once', instructions: 'x' })
     const { llm } = scripted()
