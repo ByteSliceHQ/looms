@@ -252,6 +252,11 @@ export interface AgentDefinition<
   readonly version: string
   readonly description?: string
   readonly model?: string
+  /**
+   * Who serves the model, for an adapter that routes between providers, such as `anthropic` or
+   * `openrouter`. Absent when the agent leaves it to the adapter.
+   */
+  readonly provider?: string
   readonly instructions: AgentInstructions<TInput>
   readonly settings?: AgentModelSettings
   readonly input?: StandardSchemaV1<any, TInput> | Schema.ConstraintDecoder<TInput>

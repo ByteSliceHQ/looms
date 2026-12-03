@@ -360,6 +360,7 @@ function runCallLlm(args: {
         () =>
           llm.complete({
             model: definition.model,
+            provider: definition.provider,
             settings: definition.settings,
             agent: { name: definition.name, version: definition.version },
             turn,

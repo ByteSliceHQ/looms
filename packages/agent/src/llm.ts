@@ -26,6 +26,8 @@ export interface LlmAgentRef {
 export interface LlmCompleteArgs {
   /** The model id the agent asked for. Absent when the agent leaves it to the adapter. */
   model?: string
+  /** Who the agent asked to serve the call. Absent when it leaves it to the adapter. */
+  provider?: string
   /** The agent's sampling settings. Absent when it sets none. */
   settings?: AgentModelSettings
   /** The agent this call is made for. */
