@@ -4,9 +4,9 @@ import {
   agent,
   conversation,
   defineAgent,
-  defineAgentSession,
+  defineInbox,
   defineTool,
-  sendAgentSessionMessage,
+  sendInboxMessage,
   stopAgentTurn,
   userMessage,
   type Message,
@@ -80,6 +80,7 @@ describe('stopping an agent turn', () => {
     expect(calls).toEqual(['slow', 'again'])
 
     expect((await looms.project(runId!, conversation)).lines.map((line) => line.content)).toEqual([
+      'slow',
       'again',
       're: again',
     ])
@@ -190,6 +191,7 @@ describe('stopping an agent turn', () => {
     ])
 
     expect((await looms.project(runId!, conversation)).lines.map((line) => line.role)).toEqual([
+      'user',
       'assistant',
       'tool',
       'user',
@@ -330,11 +332,11 @@ describe('stopping an agent turn', () => {
     await looms.stop()
   })
 
-  test('cancels the active turn of an agent session and keeps the session open', async () => {
+  test('cancels the active turn of an inbox and keeps the inbox open', async () => {
     const calls: string[] = []
 
     const assistant = defineAgent({
-      name: 'session-assistant',
+      name: 'inbox-assistant',
       instructions: 'answer',
       runTurn: ({ messages, signal }) => {
         const text = lastUserText(messages)
@@ -346,11 +348,11 @@ describe('stopping an agent turn', () => {
       },
     })
 
-    const session = defineAgentSession({ name: 'stoppable-session', agent: assistant })
-    const looms = createLooms({ modules: [agent({ definitions: [assistant, session] })] })
-    const started = await looms.start(session)
+    const inbox = defineInbox({ name: 'stoppable-inbox', agent: assistant })
+    const looms = createLooms({ modules: [agent({ definitions: [assistant, inbox] })] })
+    const started = await looms.start(inbox)
 
-    const first = sendAgentSessionMessage(looms, started.runId, 'msg-1', 'slow')
+    const first = sendInboxMessage(looms, started.runId, 'msg-1', 'slow')
     await waitFor(() => calls.length === 1)
 
     const stopped = await looms.signal(started.runId, [
@@ -359,7 +361,7 @@ describe('stopping an agent turn', () => {
 
     await first
     expect(stopped.status).toBe('running')
-    await sendAgentSessionMessage(looms, started.runId, 'msg-2', 'fast')
+    await sendInboxMessage(looms, started.runId, 'msg-2', 'fast')
 
     expect(calls).toEqual(['slow', 'fast'])
     await looms.stop()

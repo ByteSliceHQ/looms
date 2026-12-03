@@ -386,6 +386,10 @@ export interface DurableObjectScheduleHost {
     options?: { idempotencyKey?: string },
   ): Promise<RunState>
   getRun(runId: string): Promise<RunState>
+  /** The run's status, or null when no run of that id has started. */
+  status(runId: string): Promise<RunStatusSnapshot | null>
+  /** A registered projection of the run, folded by its object. See `readProjection`. */
+  projection(runId: string, name: string): Promise<JsonValue>
 }
 
 /** `ScheduleHost` for a Worker that reconciles schedules onto Durable Objects. */
@@ -406,6 +410,8 @@ export function durableObjectScheduleHost(namespace: {
     },
     signal: (runId, events, options) => runs.getByName(runId).signal(events, options),
     getRun: (runId) => runs.getByName(runId).getRun(),
+    status: (runId) => runs.getByName(runId).status(),
+    projection: (runId, name) => runs.getByName(runId).projection(name),
   }
 }
 

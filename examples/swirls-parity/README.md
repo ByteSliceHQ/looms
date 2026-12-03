@@ -19,7 +19,7 @@ cd examples && bun test swirls-parity
 | Queue duplicate delivery, crash-before-started, long attempt            | `worker-queue.test.ts`             |
 | Non-retryable failure with fallback                                     | `worker-queue.test.ts`             |
 | Agent structured output                                                 | `agent-schedule-projector.test.ts` |
-| Agent session: 500 turns, steering, stop, compaction                    | `agent-schedule-projector.test.ts` |
+| Inbox: 500 turns, steering, stop, compaction                            | `agent-schedule-projector.test.ts` |
 | Cron across a daylight-saving transition                                | `agent-schedule-projector.test.ts` |
 | Event-log projector rebuilt from cursor 0                               | `agent-schedule-projector.test.ts` |
 

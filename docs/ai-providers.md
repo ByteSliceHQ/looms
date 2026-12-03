@@ -47,7 +47,7 @@ await looms.signal(runId, [
 ])
 ```
 
-`steer`, agent session messages and thread input shaped `{ text, attachments }` take the same list. Tell the adapter how to read a reference when it builds a model call:
+`steer`, inbox messages and thread input shaped `{ text, attachments }` take the same list. Tell the adapter how to read a reference when it builds a model call:
 
 ```ts
 const llm = vercelLlm({
@@ -99,7 +99,11 @@ Set `output` to a schema and the model gets a `submit_output` tool that takes th
 
 ### Context compaction
 
-When the model call fails because the prompt exceeded the context window, Looms runs `compact` (or `defaultAgentCompactor`), records `agent.context.compacted` with the shorter conversation, and retries the turn once. The default keeps the first message and the most recent ones, and never keeps a tool result without the assistant message that requested it.
+Looms compacts a conversation in two cases: before a turn, once the previous model call's input reached `compactAt: { inputTokens }`, and when a model call fails because the prompt exceeded the context window, after which it makes the call again once. Either way it runs `compact` (or `defaultAgentCompactor`) and records `agent.context.compacted` with the shorter conversation, which later turns build on.
+
+The default keeps the first message (the task), the message the agent is answering and the six most recent messages as they are, and never keeps a tool result without the assistant message that asked for it. The rest it replaces with a summary that the agent's own model writes, asked with no tools and given a transcript where each message is cut to 2,000 characters. If that call fails, a note saying how many messages were left out takes the summary's place. A custom compactor gets the same `summarize(messages)` in its context.
+
+Set `compactAt` well under the model's context window, so there is room for the summarizing call. The overflow path relies on the adapter's error: Looms recognizes the provider's wording (`prompt is too long`, `context_length_exceeded`, `maximum context length` and the like), so an adapter should keep the provider's error message in the error it throws.
 
 ### Tools resolved per turn
 

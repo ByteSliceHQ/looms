@@ -4,8 +4,8 @@ import {
   agent,
   cancelActiveAgentTurn,
   defineAgent,
-  defineAgentSession,
-  sendAgentSessionMessage,
+  defineInbox,
+  sendInboxMessage,
 } from '@looms/agent'
 
 import { createLooms } from './looms'
@@ -46,16 +46,16 @@ describe('run execution isolation', () => {
       },
     })
 
-    const session = defineAgentSession({ name: 'isolated-session', agent: assistant })
-    const looms = createLooms({ modules: [agent({ definitions: [assistant, session] })] })
+    const inbox = defineInbox({ name: 'isolated-inbox', agent: assistant })
+    const looms = createLooms({ modules: [agent({ definitions: [assistant, inbox] })] })
     const sharedThreadId = 'shared-thread'
-    const firstRun = await looms.start(session, undefined, { threadId: sharedThreadId })
-    const firstSend = sendAgentSessionMessage(looms, firstRun.runId, 'same-message', 'wait')
+    const firstRun = await looms.start(inbox, undefined, { threadId: sharedThreadId })
+    const firstSend = sendInboxMessage(looms, firstRun.runId, 'same-message', 'wait')
 
     await waitFor(() => invocation === 1)
 
-    const secondRun = await looms.start(session, undefined, { threadId: sharedThreadId })
-    const secondSend = sendAgentSessionMessage(looms, secondRun.runId, 'same-message', 'wait')
+    const secondRun = await looms.start(inbox, undefined, { threadId: sharedThreadId })
+    const secondSend = sendInboxMessage(looms, secondRun.runId, 'same-message', 'wait')
 
     await waitFor(() => invocation === 2)
     await cancelActiveAgentTurn(looms, firstRun.runId)

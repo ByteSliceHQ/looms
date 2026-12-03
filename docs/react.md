@@ -248,6 +248,38 @@ export function StreamingReply({ runId }: { runId: string }) {
 
 Define live folds at module scope. The store caches incremental state in a `WeakMap` keyed by the definition object. Outside React, `foldLive(fold, events)` returns the same state `useLiveFold` would for that event list.
 
+For an agent's whole conversation, use the fold the agent module ships rather than writing one. `useAgentConversation` from `@swirls/looms/agent/react` returns what the person said, each turn's text as it streams, each tool call with its progress, result and child run, the end of each exchange (`agent.reply`), and token totals:
+
+```tsx
+import { useRunStore } from '@swirls/looms/react'
+import { useAgentConversation } from '@swirls/looms/agent/react'
+
+export function Conversation({ runId }: { runId: string }) {
+  const store = useRunStore(runId)
+  const { items, status } = useAgentConversation(store)
+
+  return (
+    <ol aria-busy={status === 'working'}>
+      {items.map((item) =>
+        item.kind === 'reply' ? null : (
+          <li key={item.seq}>
+            {item.text}
+            {item.kind === 'assistant' &&
+              item.toolCalls.map((call) => (
+                <span key={call.id}>
+                  {call.name}: {call.status}
+                </span>
+              ))}
+          </li>
+        ),
+      )}
+    </ol>
+  )
+}
+```
+
+It follows the run's root agent; pass `{ threadId }` to follow a child agent instead.
+
 ## Typed Event Catalogs
 
 Wire events arrive as JSON, but your modules already declare typed Effect Schema catalogs. Register them once so React hooks infer payloads without casts:

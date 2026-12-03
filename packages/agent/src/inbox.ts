@@ -13,23 +13,23 @@ import {
   type ThreadDefinition,
 } from '@looms/core'
 
-import type { AgentSessionDefinition } from './definitions'
+import type { InboxDefinition } from './definitions'
 import { agentModule } from './scope'
 import { attachmentsField, userLine } from './types'
 import type {
-  AgentSessionActiveTurn,
-  AgentSessionClosure,
-  AgentSessionMessage,
-  AgentSessionSnapshot,
-  AgentSessionState,
-  AgentSessionTurnStatus,
+  InboxActiveTurn,
+  InboxClosure,
+  InboxMessage,
+  InboxSnapshot,
+  InboxState,
+  InboxTurnStatus,
 } from './types'
 
 function objectPayload(event: EventEnvelope): { [key: string]: JsonValue } {
   return Predicate.isObject(event.payload) ? event.payload : {}
 }
 
-function messageFrom(value: JsonValue | undefined): AgentSessionMessage | null {
+function messageFrom(value: JsonValue | undefined): InboxMessage | null {
   const payload = Predicate.isObject(value) ? value : {}
   return Predicate.isString(payload.messageId) && Predicate.isString(payload.text)
     ? {
@@ -55,7 +55,7 @@ function consumedIds(event: EventEnvelope): string[] {
   return Array.isArray(ids) ? ids.filter(Predicate.isString) : []
 }
 
-type ClosureStatus = Omit<AgentSessionClosure, 'messageId'>
+type ClosureStatus = Omit<InboxClosure, 'messageId'>
 
 function closureStatus(event: EventEnvelope): ClosureStatus {
   const payload = objectPayload(event)
@@ -73,19 +73,15 @@ function closureStatus(event: EventEnvelope): ClosureStatus {
   return { status, error }
 }
 
-function close(
-  messageId: string,
-  status: AgentSessionTurnStatus,
-  error?: string,
-): AgentSessionClosure {
+function close(messageId: string, status: InboxTurnStatus, error?: string): InboxClosure {
   return error === undefined ? { messageId, status } : { messageId, status, error }
 }
 
-export function createAgentSessionThread(
-  definitions: DefinitionStore<AgentSessionDefinition>,
-): ThreadDefinition<AgentSessionState> {
-  return agentModule.thread<AgentSessionState>({
-    kind: 'agent-session',
+export function createInboxThread(
+  definitions: DefinitionStore<InboxDefinition>,
+): ThreadDefinition<InboxState> {
+  return agentModule.thread<InboxState>({
+    kind: 'inbox',
     initialState: (ctx) => {
       const definition = definitions.get(ctx.definitionName, ctx.definitionVersion)
       return {
@@ -122,7 +118,7 @@ export function createAgentSessionThread(
           }
         }
 
-        case 'agent.session.message.submitted': {
+        case 'agent.inbox.message.submitted': {
           const payload = objectPayload(event)
           const message = messageFrom(payload)
 
@@ -163,7 +159,7 @@ export function createAgentSessionThread(
           }
         }
 
-        case 'agent.session.turn.started': {
+        case 'agent.inbox.turn.started': {
           const messageId = event.payload.messageId
           const admitted = state.pendingMessages.find((message) => message.messageId === messageId)
 
@@ -171,7 +167,7 @@ export function createAgentSessionThread(
           const text = turnMessages.map((message) => message.text).join('\n')
           const attachments = turnMessages.flatMap((message) => message.attachments ?? [])
 
-          const activeTurn: AgentSessionActiveTurn =
+          const activeTurn: InboxActiveTurn =
             attachments.length > 0
               ? { messageId, childThreadId: event.payload.childThreadId, text, attachments }
               : { messageId, childThreadId: event.payload.childThreadId, text }
@@ -188,21 +184,21 @@ export function createAgentSessionThread(
           }
         }
 
-        case 'agent.session.steer.delivered':
+        case 'agent.inbox.steer.delivered':
           return {
             ...state,
             pendingSteerDeliveries: state.pendingSteerDeliveries.filter(
               (message) => message.messageId !== event.payload.messageId,
             ),
           }
-        case 'agent.session.turn.closed':
+        case 'agent.inbox.turn.closed':
           return {
             ...state,
             pendingClosures: state.pendingClosures.filter(
               (closure) => closure.messageId !== event.payload.messageId,
             ),
           }
-        case 'agent.session.cancel.requested':
+        case 'agent.inbox.cancel.requested':
         case 'agent.turn.stopped':
         case 'runtime.thread.cancel.requested':
           return state.activeTurn ? { ...state, cancelling: true } : state
@@ -211,7 +207,7 @@ export function createAgentSessionThread(
           const payload = objectPayload(event)
           const tag = Predicate.isObject(payload.tag) ? payload.tag : {}
 
-          if (tag.kind === 'agent-session-idle') {
+          if (tag.kind === 'inbox-idle') {
             if (tag.deadlineAt === state.idleDeadlineAt && state.activeTurn === null) {
               return { ...state, parked: true, idleDeadlineAt: null }
             }
@@ -219,7 +215,7 @@ export function createAgentSessionThread(
             return state
           }
 
-          if (tag.kind !== 'agent-session-turn' || !state.activeTurn) {
+          if (tag.kind !== 'inbox-turn' || !state.activeTurn) {
             return state
           }
 
@@ -268,11 +264,11 @@ export function createAgentSessionThread(
         effects.push(
           emit(
             agentModule.input(
-              'session.turn.closed',
+              'inbox.turn.closed',
               { messageId: closure.messageId, status: closure.status, error: closure.error },
               { threadId: ctx.threadId },
             ),
-            `session_close_${closure.messageId}`,
+            `inbox_close_${closure.messageId}`,
           ),
         )
       }
@@ -294,15 +290,15 @@ export function createAgentSessionThread(
               },
               { threadId: state.activeTurn.childThreadId },
             ),
-            `session_steer_${message.messageId}`,
+            `inbox_steer_${message.messageId}`,
           ),
           emit(
             agentModule.input(
-              'session.steer.delivered',
+              'inbox.steer.delivered',
               { messageId: message.messageId, activeMessageId: state.activeTurn.messageId },
               { threadId: ctx.threadId },
             ),
-            `session_steer_delivered_${message.messageId}`,
+            `inbox_steer_delivered_${message.messageId}`,
           ),
         )
       }
@@ -337,7 +333,7 @@ export function createAgentSessionThread(
               ],
               match: { threadId: turnThreadId },
             },
-            tag: { kind: 'agent-session-turn', messageId },
+            tag: { kind: 'inbox-turn', messageId },
           }),
         )
 
@@ -352,14 +348,14 @@ export function createAgentSessionThread(
         effects.push(
           emit(
             agentModule.input(
-              'session.turn.started',
+              'inbox.turn.started',
               {
                 messageId: next.messageId,
                 childThreadId: ctx.ids.derive('thread', [ctx.threadId, 'turn', next.messageId]),
               },
               { threadId: ctx.threadId },
             ),
-            `session_admit_${next.messageId}`,
+            `inbox_admit_${next.messageId}`,
           ),
         )
 
@@ -370,8 +366,8 @@ export function createAgentSessionThread(
         effects.push(
           wait({
             waitId: createWaitId(ctx.threadId, 'mailbox'),
-            on: { type: 'agent.session.message.submitted', match: { threadId: ctx.threadId } },
-            tag: { kind: 'agent-session-mailbox' },
+            on: { type: 'agent.inbox.message.submitted', match: { threadId: ctx.threadId } },
+            tag: { kind: 'inbox-mailbox' },
           }),
         )
       } else {
@@ -379,7 +375,7 @@ export function createAgentSessionThread(
           wait({
             waitId: createWaitId(ctx.threadId, `idle_${state.idleDeadlineAt}`),
             on: { timerAt: state.idleDeadlineAt },
-            tag: { kind: 'agent-session-idle', deadlineAt: state.idleDeadlineAt },
+            tag: { kind: 'inbox-idle', deadlineAt: state.idleDeadlineAt },
           }),
         )
       }
@@ -389,7 +385,7 @@ export function createAgentSessionThread(
   })
 }
 
-export function agentSessionSnapshot(state: AgentSessionState): AgentSessionSnapshot {
+export function inboxSnapshot(state: InboxState): InboxSnapshot {
   return {
     activeTurnId: state.activeTurn?.messageId ?? null,
     activeChildThreadId: state.activeTurn?.childThreadId ?? null,

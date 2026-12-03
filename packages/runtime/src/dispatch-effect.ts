@@ -141,8 +141,20 @@ export function dispatchEffect(
               input: eff.input,
               idempotencyKey: eff.runId,
               close: eff.close,
+              // What the launch adds is laid over the attributes the child would inherit.
+              attributes:
+                eff.attributes === undefined
+                  ? undefined
+                  : { ...effCtx.attributes, ...eff.attributes },
             })
-            .pipe(Effect.map(() => []))
+            .pipe(
+              Effect.map(() => []),
+              // A launch the child refuses, such as for an undeclared attribute or an unknown
+              // definition, fails this effect, so the thread that asked can answer it.
+              Effect.catch((err) =>
+                Effect.succeed([failedAttempt(effCtx.effectId, currentThreadId, err)]),
+              ),
+            )
 
         case 'runtime.cancelRun':
           return launcher.cancel(eff.runId).pipe(Effect.map(() => []))

@@ -1,6 +1,6 @@
 {
   "name": "@swirls/looms",
-  "version": "0.32.0",
+  "version": "0.33.0",
   "description": "Pluggable event-sourced runtime for durable agents and workflows",
   "homepage": "https://github.com/ByteSliceHQ/looms#readme",
   "bugs": {
@@ -40,6 +40,10 @@
     "./agent/debugger": {
       "types": "./dist/agent/debugger/index.d.ts",
       "import": "./dist/agent/debugger/index.js"
+    },
+    "./agent/react": {
+      "types": "./dist/agent/react/index.d.ts",
+      "import": "./dist/agent/react/index.js"
     },
     "./ai-vercel": {
       "types": "./dist/ai-vercel/index.d.ts",

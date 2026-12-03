@@ -4,9 +4,9 @@ import {
   agent,
   conversation,
   defineAgent,
-  defineAgentSession,
+  defineInbox,
   defineTool,
-  sendAgentSessionMessage,
+  sendInboxMessage,
   stepCountIs,
   stopAgentTurn,
   userMessage,
@@ -99,6 +99,7 @@ describe('conversational agent turns', () => {
     expect(answered.status).toBe('running')
 
     expect((await looms.project(runId, conversation)).lines.map((line) => line.content)).toEqual([
+      'q1',
       'one two three four five six',
       'q2',
       'q3',
@@ -124,6 +125,7 @@ describe('conversational agent turns', () => {
     expect(probe.aborts).toHaveLength(1)
 
     expect((await looms.project(runId, conversation)).lines.map((line) => line.content)).toEqual([
+      'q1',
       'one two three four five six',
       'q2',
     ])
@@ -131,14 +133,14 @@ describe('conversational agent turns', () => {
     await looms.stop()
   })
 
-  test('stopAgentTurn() without a thread id aborts the active turn of an agent session', async () => {
-    const assistant = defineAgent({ name: 'session-chat', instructions: 'x' })
-    const session = defineAgentSession({ name: 'chat-session', agent: assistant })
+  test('stopAgentTurn() without a thread id aborts the active turn of an inbox', async () => {
+    const assistant = defineAgent({ name: 'inbox-chat', instructions: 'x' })
+    const inbox = defineInbox({ name: 'chat-inbox', agent: assistant })
     const { llm, probe } = streamingLlm()
-    const looms = createLooms({ modules: [agent({ definitions: [assistant, session], llm })] })
+    const looms = createLooms({ modules: [agent({ definitions: [assistant, inbox], llm })] })
 
-    const { runId } = await looms.start(session)
-    const stoppedTurn = sendAgentSessionMessage(looms, runId, 'msg-1', 'q1')
+    const { runId } = await looms.start(inbox)
+    const stoppedTurn = sendInboxMessage(looms, runId, 'msg-1', 'q1')
     await waitFor(() => probe.streaming === 1)
     const stopped = await looms.signal(runId, [stopAgentTurn()])
     await stoppedTurn
@@ -174,6 +176,7 @@ describe('conversational agent turns', () => {
     expect((await looms.getRun(runId)).status).toBe('running')
 
     expect((await looms.project(runId, conversation)).lines.map((line) => line.content)).toEqual([
+      'q1',
       're: q1',
       'q2',
       're: q2',
@@ -186,7 +189,7 @@ describe('conversational agent turns', () => {
     await looms.stop()
   })
 
-  test('maxTurns still fails a conversational agent that loops on one message', async () => {
+  test('maxTurns ends the exchange of a conversational agent that loops, and keeps it open', async () => {
     let calls = 0
     const noop = defineTool({ name: 'noop', description: 'does nothing', handler: () => ({}) })
 
@@ -211,8 +214,20 @@ describe('conversational agent turns', () => {
 
     // Two turns answered q1 and q2; the loop then gets its own three before the limit trips.
     expect(calls).toBe(5)
-    expect(looped.status).toBe('failed')
-    expect(looped.threads[threadId]?.error).toBe('Max turns exceeded (3)')
+    // The conversation outlives the reply it could not give, and says why.
+    expect(looped.status).toBe('running')
+    expect(looped.threads[threadId]?.status).toBe('running')
+
+    const replies = (await looms.getEvents(runId)).filter((event) => event.type === 'agent.reply')
+
+    expect(replies.at(-1)?.payload).toMatchObject({
+      status: 'failed',
+      error: 'Max turns exceeded (3)',
+    })
+
+    const after = await looms.signal(runId, [userMessage({ content: 'q3' })])
+    expect(after.status).toBe('running')
+    expect(calls).toBe(6)
     await looms.stop()
   })
 

@@ -3,7 +3,7 @@ import { describe, expect, test } from 'bun:test'
 import { createEvent, project, type JsonValue } from '@looms/core'
 
 import { conversation, tokenUsage, turnActivity } from './projections'
-import { ConversationSchema, TokenUsageSchema } from './types'
+import { ConversationSchema, TokenTotalsSchema } from './types'
 
 function assignSeq<T extends { seq: number }>(events: T[]): T[] {
   return events.map((e, idx) => ({ ...e, seq: idx + 1 }))
@@ -53,8 +53,8 @@ describe('agent projections with Effect schemas', () => {
     expect(result.lines[2]?.content).toBe(JSON.stringify({ matches: 3 }))
   })
 
-  test('tokenUsage projection attaches TokenUsageSchema as shape', () => {
-    expect(tokenUsage.shape).toBe(TokenUsageSchema)
+  test('tokenUsage projection attaches TokenTotalsSchema as shape', () => {
+    expect(tokenUsage.shape).toBe(TokenTotalsSchema)
     expect(tokenUsage.initialState).toEqual({ input: 0, output: 0 })
 
     const events = assignSeq([
