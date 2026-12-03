@@ -10,6 +10,7 @@ import {
   asRunTool,
   AGENT_DEPTH_ATTRIBUTE,
   childRunIdFor,
+  COMPACTION_SUMMARY_INSTRUCTIONS,
   defineAgent,
   defineTool,
   LlmCallError,
@@ -625,6 +626,123 @@ function envelope(seq: number, type: string, payload: JsonValue, ephemeral = fal
     ephemeral: ephemeral || undefined,
   }
 }
+
+/**
+ * A model that answers `re: <latest user line>`, reports 30 input tokens per message it was
+ * sent, and writes `summary of <n> messages` when asked to summarize.
+ */
+function sizing(options: { readonly refuseAt?: number } = {}) {
+  const calls: LlmCompleteArgs[] = []
+  const summaries: LlmCompleteArgs[] = []
+
+  const llm: LlmAdapter = {
+    complete: async (args) => {
+      if (args.instructions === COMPACTION_SUMMARY_INSTRUCTIONS) {
+        summaries.push(args)
+        const transcript = args.messages.at(-1)?.content ?? ''
+        return {
+          message: {
+            role: 'assistant',
+            content: `summary of ${transcript.split('\n\n').length} messages`,
+          },
+        }
+      }
+
+      calls.push(args)
+      const summarized = args.messages.some((line) => line.content.startsWith('Summary of'))
+
+      if (
+        options.refuseAt !== undefined &&
+        !summarized &&
+        args.messages.length >= options.refuseAt
+      ) {
+        throw new LlmCallError('the model refused the request (400): prompt is too long', {
+          retryable: false,
+          status: 400,
+        })
+      }
+
+      const lastUser = args.messages.findLast((line) => line.role === 'user')
+
+      return {
+        message: { role: 'assistant', content: `re: ${lastUser?.content}` },
+        usage: { input: args.messages.length * 30, output: 3 },
+      }
+    },
+  }
+
+  return { llm, calls, summaries }
+}
+
+const chatter = async (looms: ReturnType<typeof createLooms>, runId: string, count: number) => {
+  for (let index = 1; index <= count; index++) {
+    await looms.signal(runId, [userMessage({ id: `m${index}`, content: `q${index}` })])
+  }
+}
+
+describe('agent compaction', () => {
+  test('a conversation past compactAt is summarized by its model before the next call', async () => {
+    const chat = defineAgent({
+      name: 'compact-at',
+      instructions: 'x',
+      conversational: true,
+      compactAt: { inputTokens: 200 },
+    })
+
+    const model = sizing()
+    const looms = createLooms({ modules: [agent({ definitions: [chat], llm: model.llm })] })
+    const { runId } = await looms.start(chat, 'hello')
+
+    await chatter(looms, runId, 4)
+
+    const events = await looms.getEvents(runId)
+    const compactions = of(events, 'agent.context.compacted').map(payloadOf)
+
+    expect(compactions).toHaveLength(1)
+    expect(compactions[0]).toMatchObject({ turn: 5, reason: 'threshold', originalCount: 9 })
+
+    // The summarizing call has no tools and reads the dropped messages as a transcript.
+    expect(model.summaries).toHaveLength(1)
+    expect(model.summaries[0]?.tools).toEqual([])
+    expect(model.summaries[0]?.messages.at(-1)?.content).toBe('Assistant: re: hello\n\nUser: q1')
+
+    // The call after compaction sees the task, the summary and the recent messages.
+    expect(model.calls.at(-1)?.messages.slice(1, 3)).toEqual([
+      { role: 'user', content: 'hello' },
+      { role: 'system', content: 'Summary of the conversation so far:\nsummary of 2 messages' },
+    ])
+
+    expect(payloadOf(of(events, 'agent.reply').at(-1))).toMatchObject({ text: 're: q4' })
+
+    // A later turn builds on the compacted conversation instead of compacting it again.
+    await chatter(looms, runId, 1)
+    expect(of(await looms.getEvents(runId), 'agent.context.compacted')).toHaveLength(1)
+
+    await looms.stop()
+  })
+
+  test('an adapter reporting an overflow gets the conversation summarized and the call made again', async () => {
+    const chat = defineAgent({ name: 'overflowing', instructions: 'x', conversational: true })
+    const model = sizing({ refuseAt: 10 })
+    const looms = createLooms({ modules: [agent({ definitions: [chat], llm: model.llm })] })
+    const { runId } = await looms.start(chat, 'hello')
+
+    await chatter(looms, runId, 4)
+
+    const events = await looms.getEvents(runId)
+
+    expect(of(events, 'agent.context.compacted').map(payloadOf)).toEqual([
+      expect.objectContaining({ turn: 5, reason: 'overflow' }),
+    ])
+
+    expect(payloadOf(of(events, 'agent.reply').at(-1))).toMatchObject({
+      status: 'answered',
+      text: 're: q4',
+    })
+
+    await looms.stop()
+  })
+})
 
 describe('agent conversation view', () => {
   test('folds a conversation with streamed text, tools and replies', async () => {

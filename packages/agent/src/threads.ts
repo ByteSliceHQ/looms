@@ -227,7 +227,11 @@ export const agentThread = agentModule.thread<AgentState>({
       }
 
       case 'agent.message': {
-        return { ...state, lines: [...state.lines, event.payload.message] }
+        return {
+          ...state,
+          lines: [...state.lines, event.payload.message],
+          lastInputTokens: event.payload.usage?.input ?? state.lastInputTokens,
+        }
       }
 
       case 'agent.tool_call.requested': {
@@ -339,6 +343,8 @@ export const agentThread = agentModule.thread<AgentState>({
           // has something new to answer.
           lines: midCallMessages.length > 0 ? [...baseLines, ...midCallMessages] : baseLines,
           alreadyCompactedTurns,
+          // The size before compaction says nothing about the conversation now.
+          lastInputTokens: undefined,
         }
       }
 
@@ -613,6 +619,7 @@ export const agentThread = agentModule.thread<AgentState>({
             input: state.input,
             structuredOutput: state.structuredOutput,
             alreadyCompacted: (state.alreadyCompactedTurns ?? []).includes(state.turn + 1),
+            lastInputTokens: state.lastInputTokens,
             consumedSteerMessageIds: state.consumedSteerMessageIds,
             awaitingReply: state.awaitingReply ?? [],
           },

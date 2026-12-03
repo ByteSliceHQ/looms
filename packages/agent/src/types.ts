@@ -183,6 +183,8 @@ export interface AgentState {
   depth: number
   structuredOutput?: JsonValue | null
   alreadyCompactedTurns?: number[]
+  /** Input tokens the latest model call reported; cleared when the conversation is compacted. */
+  lastInputTokens?: number
   pendingSteer: Message | null
   input: JsonValue
   output: JsonValue | null

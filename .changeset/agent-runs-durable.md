@@ -16,6 +16,7 @@ Agents that a host can run as durable, streamed conversations, with tools that s
 - **Workflows.** `ctx.spawn(child, input, { execution: 'run' })` runs one child as a run of its own, whatever the workflow's `childExecution`.
 - **Durable Object host.** `durableObjectScheduleHost` also answers a run's `status` and a registered `projection`, for a Worker that reads runs it does not hold.
 - **A refused launch fails its effect.** A `launch` the child run refuses (an unknown definition, an undeclared attribute) is now a `runtime.effect.failed` for the thread that asked instead of an error that ended its wake. An agent answers the tool call that launched it with the reason.
+- **Compaction.** `compactAt: { inputTokens }` compacts before a turn once the previous call's input reached it, instead of waiting for the model to refuse an overflow. `defaultAgentCompactor` now keeps the request being answered as well as the task and the six most recent messages, and replaces the rest with a summary the agent's own model writes (a note when it cannot), through the new `summarize` on `AgentCompactionContext`. A compaction that would keep as much as there was is not recorded.
 - **Launch attributes.** `launch({ attributes })` lays attributes over those the child run inherits.
 
 **Breaking:**
@@ -24,3 +25,4 @@ Agents that a host can run as durable, streamed conversations, with tools that s
 - `ToolContext` has the new required `toolCallId`, `effectId`, `ids` and `progress`, so code that builds one by hand must supply them.
 - `EffectsTool.effects` receives a second argument.
 - The `tokenUsage` projection's shape is `TokenTotalsSchema`.
+- `defaultAgentCompactor` returns a promise, and `AgentCompactionContext` has the required `summarize`.

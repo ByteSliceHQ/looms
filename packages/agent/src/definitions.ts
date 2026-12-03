@@ -23,6 +23,11 @@ export interface AgentCompactionContext {
   readonly turn: number
   readonly messages: readonly Message[]
   readonly reason: 'overflow' | 'manual' | 'threshold'
+  /**
+   * Asks the agent's own model to summarize `messages` for the assistant that carries the
+   * conversation on, with no tools. Rejects when the model cannot answer.
+   */
+  readonly summarize: (messages: readonly Message[]) => Promise<string>
 }
 
 export interface AgentCompactedResult {
@@ -34,31 +39,128 @@ export type AgentCompactor = (
   ctx: AgentCompactionContext,
 ) => Promise<AgentCompactedResult> | AgentCompactedResult
 
-const COMPACTION_RECENT_MESSAGES = 4
+/** Compact before a model call once the previous call's input reached this many tokens. */
+export interface AgentCompactAt {
+  readonly inputTokens: number
+}
+
+const COMPACTION_RECENT_MESSAGES = 6
+
+/** The longest a single message may be in the transcript the summarizing call reads. */
+const COMPACTION_LINE_LIMIT = 2_000
+
+/** What the summarizing call is told. */
+export const COMPACTION_SUMMARY_INSTRUCTIONS = [
+  'You summarize a conversation between a user and an assistant so the assistant can carry it on without the full transcript.',
+  'Keep what the user asked for and still wants, decisions made, facts the conversation established (names, ids, numbers, dates), what tools returned that still matters, and what was about to happen next.',
+  'Leave out pleasantries and anything settled that no longer matters. Write short plain sentences or bullets, in the third person.',
+].join(' ')
 
 /**
- * Keeps the first message (the task) and the most recent messages, replacing the rest with a
- * note. The recent window never starts on a tool result, so every kept result still follows
- * the assistant message that requested it.
+ * How a conversation splits for compaction. `head` is kept as it is: the first message (the task)
+ * and, when it is older than the recent window, the latest user message, which is what the agent
+ * is answering. `dropped` is summarized. `tail` is the recent window, kept as it is; it never
+ * starts on a tool result, so every kept result follows the assistant message that asked for it.
+ * Undefined when too little would be dropped to be worth a summary.
  */
-export function defaultAgentCompactor(ctx: AgentCompactionContext): AgentCompactedResult {
-  let start = ctx.messages.length - COMPACTION_RECENT_MESSAGES
+export interface CompactionPlan {
+  readonly head: readonly Message[]
+  readonly dropped: readonly Message[]
+  readonly tail: readonly Message[]
+}
 
-  while (start > 1 && ctx.messages[start]?.role === 'tool') {
+export function planCompaction(
+  messages: readonly Message[],
+  keepRecent: number = COMPACTION_RECENT_MESSAGES,
+): CompactionPlan | undefined {
+  let start = messages.length - keepRecent
+
+  while (start > 1 && messages[start]?.role === 'tool') {
     start -= 1
   }
 
-  if (start <= 1) {
+  const first = messages[0]
+
+  if (start <= 1 || first === undefined) {
+    return undefined
+  }
+
+  const latestUser = messages.findLastIndex((message) => message.role === 'user')
+  const keepsLatestUser = latestUser > 0 && latestUser < start
+  const asked = messages[latestUser]
+
+  const dropped = messages
+    .slice(1, start)
+    .filter((_message, index) => !keepsLatestUser || index + 1 !== latestUser)
+
+  if (dropped.length < 2) {
+    return undefined
+  }
+
+  return {
+    head: keepsLatestUser && asked !== undefined ? [first, asked] : [first],
+    dropped,
+    tail: messages.slice(start),
+  }
+}
+
+function clipped(text: string): string {
+  return text.length <= COMPACTION_LINE_LIMIT ? text : `${text.slice(0, COMPACTION_LINE_LIMIT)} […]`
+}
+
+/** The messages as a plain transcript for the summarizing call, each clipped to a bounded length. */
+export function compactionTranscript(messages: readonly Message[]): string {
+  return messages
+    .map((message) => {
+      switch (message.role) {
+        case 'user':
+          return `User: ${clipped(message.content)}`
+
+        case 'assistant': {
+          const calls = (message.toolCalls ?? []).map(
+            (call) => `${call.name}(${clipped(JSON.stringify(call.arguments))})`,
+          )
+
+          return calls.length === 0
+            ? `Assistant: ${clipped(message.content)}`
+            : `Assistant: ${clipped(message.content)} [called ${calls.join(', ')}]`
+        }
+
+        case 'tool':
+          return `Result of ${message.name ?? 'a tool'}: ${clipped(message.content)}`
+
+        default:
+          // A system line is a summary an earlier compaction wrote.
+          return `Earlier summary: ${clipped(message.content)}`
+      }
+    })
+    .join('\n\n')
+}
+
+/**
+ * Keeps the task, the request being answered and the most recent messages as they are, and
+ * replaces the rest with a summary the agent's model writes. When the model cannot write one,
+ * a note says how much was left out, so the turn still goes ahead.
+ */
+export async function defaultAgentCompactor(
+  ctx: AgentCompactionContext,
+): Promise<AgentCompactedResult> {
+  const plan = planCompaction(ctx.messages)
+
+  if (plan === undefined) {
     return { messages: [...ctx.messages] }
   }
 
-  const summary = `[${start - 1} earlier messages compacted for context window]`
-  const summaryMessage: Message = { role: 'system', content: summary }
+  const summary = await ctx
+    .summarize(plan.dropped)
+    .catch(() => `${plan.dropped.length} earlier messages were left out to fit the context window.`)
 
-  return {
-    messages: [...ctx.messages.slice(0, 1), summaryMessage, ...ctx.messages.slice(start)],
-    summary,
+  const summaryMessage: Message = {
+    role: 'system',
+    content: `Summary of the conversation so far:\n${summary}`,
   }
+
+  return { messages: [...plan.head, summaryMessage, ...plan.tail], summary }
 }
 
 const CONTEXT_OVERFLOW_MARKERS = [
@@ -269,8 +371,17 @@ export interface AgentDefinition<
   resolveTools?(
     ctx: AgentToolResolutionContext<TInput>,
   ): Promise<readonly AgentToolEntry[]> | readonly AgentToolEntry[]
-  /** Shrinks the conversation after the model reports a context overflow. */
+  /**
+   * Shrinks the conversation, after the model reports a context overflow or once `compactAt` is
+   * reached. Default `defaultAgentCompactor`.
+   */
   readonly compact?: AgentCompactor
+  /**
+   * Compact before a turn once the previous model call's input reached `inputTokens`, instead of
+   * waiting for the model to refuse an overflowing call. Set it well under the model's context
+   * window, so the summarizing call has room too.
+   */
+  readonly compactAt?: AgentCompactAt
   /**
    * Most model turns the agent may take before its thread fails. Default 20. A conversational
    * agent counts from its latest user message, so the limit bounds one reply.

@@ -11,6 +11,8 @@ import {
 
 import {
   buildStructuredOutputInstructions,
+  COMPACTION_SUMMARY_INSTRUCTIONS,
+  compactionTranscript,
   defaultAgentCompactor,
   defineTool,
   isContextOverflowError,
@@ -42,6 +44,8 @@ const CallLlmInput = Schema.Struct({
   input: Schema.optional(Schema.Json),
   structuredOutput: Schema.optional(Schema.NullOr(Schema.Json)),
   alreadyCompacted: Schema.optional(Schema.Boolean),
+  /** Input tokens the agent's previous model call reported, for `compactAt`. */
+  lastInputTokens: Schema.optional(Schema.Finite),
   consumedSteerMessageIds: Schema.optional(Schema.Array(Schema.String)),
   /** Ids of the messages that arrived since the last reply, oldest first. */
   awaitingReply: Schema.optional(Schema.Array(Schema.String)),
@@ -214,6 +218,7 @@ export const callLlmEffect = agentModule.effect({
       input: input.input ?? null,
       structuredOutput: input.structuredOutput ?? null,
       alreadyCompacted: input.alreadyCompacted ?? false,
+      lastInputTokens: input.lastInputTokens,
       consumedSteerMessageIds: [...(input.consumedSteerMessageIds ?? [])],
       awaitingReply: [...(input.awaitingReply ?? [])],
       run: {
@@ -238,6 +243,7 @@ function runCallLlm(args: {
   input: JsonValue
   structuredOutput: JsonValue | null
   alreadyCompacted: boolean
+  lastInputTokens: number | undefined
   consumedSteerMessageIds: string[]
   awaitingReply: string[]
   run: AgentRunContext
@@ -394,47 +400,89 @@ function runCallLlm(args: {
 
     let currentMessages = turnCtx.messages
 
+    const services = yield* Effect.context()
+
+    /** The agent's own model, asked with no tools to summarize what compaction leaves out. */
+    const summarize = (dropped: readonly Message[]): Promise<string> =>
+      Effect.runPromiseWith(services)(
+        llm
+          .complete({
+            model: definition.model,
+            provider: definition.provider,
+            agent: { name: definition.name, version: definition.version },
+            turn,
+            input,
+            instructions: COMPACTION_SUMMARY_INSTRUCTIONS,
+            messages: [
+              { role: 'system', content: COMPACTION_SUMMARY_INSTRUCTIONS },
+              { role: 'user', content: compactionTranscript(dropped) },
+            ],
+            tools: [],
+            toolSpecs: [],
+            run: args.run,
+            signal,
+          })
+          .pipe(Effect.map((result) => result.message.content)),
+      )
+
+    /**
+     * Replaces the conversation with what the compactor keeps, recorded so later turns build on
+     * it. False when the compactor keeps as much as there was, and nothing is recorded.
+     */
+    const compact = (reason: 'overflow' | 'threshold') =>
+      Effect.gen(function* () {
+        const compactor = definition.compact ?? defaultAgentCompactor
+        const originalCount = currentMessages.length
+
+        const compacted = yield* Effect.tryPromise({
+          try: () =>
+            Promise.resolve(
+              compactor({ threadId, turn, messages: currentMessages, reason, summarize }),
+            ),
+          catch: (cause) => new AgentExecutionError('context compaction', cause),
+        })
+
+        if (compacted.messages.length >= originalCount) {
+          return false
+        }
+
+        events.push({
+          type: 'agent.context.compacted',
+          payload: {
+            turn,
+            originalCount,
+            compactedCount: compacted.messages.length,
+            summary: compacted.summary,
+            reason,
+            messages: [...compacted.messages],
+          },
+          threadId,
+        })
+
+        currentMessages = [...compacted.messages]
+
+        return true
+      })
+
+    // Compacting before the model refuses an overflow keeps room for the summarizing call.
+    const reachedCompactAt =
+      definition.compactAt !== undefined &&
+      args.lastInputTokens !== undefined &&
+      args.lastInputTokens >= definition.compactAt.inputTokens
+
+    const compactedFirst =
+      !args.alreadyCompacted && reachedCompactAt ? yield* compact('threshold') : false
+
     const attempted = yield* executeTurn(currentMessages).pipe(
       Effect.matchEffect({
-        onFailure: (err) => {
-          if (isContextOverflowError(err) && !args.alreadyCompacted) {
-            return Effect.gen(function* () {
-              const compactor = definition.compact ?? defaultAgentCompactor
-              const originalCount = currentMessages.length
-
-              const compacted = yield* Effect.tryPromise({
-                try: () =>
-                  Promise.resolve(
-                    compactor({
-                      threadId,
-                      turn,
-                      messages: currentMessages,
-                      reason: 'overflow',
-                    }),
-                  ),
-                catch: (cause) => new AgentExecutionError('context compaction', cause),
-              })
-
-              events.push({
-                type: 'agent.context.compacted',
-                payload: {
-                  turn,
-                  originalCount,
-                  compactedCount: compacted.messages.length,
-                  summary: compacted.summary,
-                  reason: 'overflow',
-                  messages: [...compacted.messages],
-                },
-                threadId,
-              })
-
-              currentMessages = [...compacted.messages]
-              return yield* executeTurn(currentMessages)
-            })
-          }
-
-          return Effect.fail(err)
-        },
+        onFailure: (err) =>
+          isContextOverflowError(err) && !args.alreadyCompacted && !compactedFirst
+            ? compact('overflow').pipe(
+                Effect.flatMap((shrunk) =>
+                  shrunk ? executeTurn(currentMessages) : Effect.fail(err),
+                ),
+              )
+            : Effect.fail(err),
         onSuccess: (res) => Effect.succeed(res),
       }),
       Effect.map((res) => ({ ok: true as const, res })),
