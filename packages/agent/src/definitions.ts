@@ -390,6 +390,13 @@ export interface AgentDefinition<
   /** Keep the run open after a reply so the next user message starts another turn. */
   readonly conversational?: boolean
   /**
+   * For a conversational agent: complete the run when this many milliseconds pass after a reply
+   * with no new message. A host that keeps a conversation going past that starts a new run, and
+   * can carry the earlier conversation in its input's `history`. Unset, a conversation stays open
+   * until it is cancelled.
+   */
+  readonly idleTimeoutMs?: number
+  /**
    * Complete with the reply's text as the thread's output, instead of `{ text }`, when the agent
    * has no structured output. For a host that uses an agent's answer as a plain string.
    */

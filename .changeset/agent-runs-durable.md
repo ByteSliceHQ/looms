@@ -17,6 +17,7 @@ Agents that a host can run as durable, streamed conversations, with tools that s
 - **Durable Object host.** `durableObjectScheduleHost` also answers a run's `status` and a registered `projection`, for a Worker that reads runs it does not hold.
 - **A refused launch fails its effect.** A `launch` the child run refuses (an unknown definition, an undeclared attribute) is now a `runtime.effect.failed` for the thread that asked instead of an error that ended its wake. An agent answers the tool call that launched it with the reason.
 - **Compaction.** `compactAt: { inputTokens }` compacts before a turn once the previous call's input reached it, instead of waiting for the model to refuse an overflow. `defaultAgentCompactor` now keeps the request being answered as well as the task and the six most recent messages, and replaces the rest with a summary the agent's own model writes (a note when it cannot), through the new `summarize` on `AgentCompactionContext`. A compaction that would keep as much as there was is not recorded.
+- **Conversations that close.** `idleTimeoutMs` on a conversational agent completes the run (output `{ closed: 'idle' }`) when that long passes after a reply with no new message; each reply carries `closesAt`. An input's `history` (messages) is where the agent starts, before the input's own message, so a host can carry a closed conversation into a new run; the `conversation` projection includes it.
 - **Launch attributes.** `launch({ attributes })` lays attributes over those the child run inherits.
 
 **Breaking:**

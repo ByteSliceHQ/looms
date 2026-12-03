@@ -80,6 +80,8 @@ export const AgentReplyPayloadSchema = Schema.Struct({
   replyTo: Schema.optional(Schema.String),
   output: Schema.optional(Schema.Json),
   error: Schema.optional(Schema.String),
+  /** When the conversation closes if no message arrives first, from the agent's `idleTimeoutMs`. */
+  closesAt: Schema.optional(Schema.Finite),
 })
 
 export const AgentSteeredPayloadSchema = Schema.Struct({

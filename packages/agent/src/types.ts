@@ -1,4 +1,4 @@
-import { Effect, Predicate, Schema } from 'effect'
+import { Effect, Option, Predicate, Schema } from 'effect'
 
 import {
   DEFAULT_DEFINITION_VERSION,
@@ -185,6 +185,10 @@ export interface AgentState {
   alreadyCompactedTurns?: number[]
   /** Input tokens the latest model call reported; cleared when the conversation is compacted. */
   lastInputTokens?: number
+  /** When an idle conversation closes, set by its latest reply and cleared by the next message. */
+  closesAt?: number
+  /** The idle timer fired on an idle conversation: the thread completes. */
+  closing?: boolean
   pendingSteer: Message | null
   input: JsonValue
   output: JsonValue | null
@@ -292,6 +296,26 @@ export function attachmentsField(value: JsonValue | undefined): { attachments?: 
 }
 
 /** The first user line of an agent started on `input`: a string, or `{ text | task | topic | prompt, attachments? }`. */
+const decodeHistory = Schema.decodeUnknownOption(Schema.Array(MessageSchema))
+
+/**
+ * The conversation an input carries on from: `history`, an earlier conversation's messages, when
+ * the input is an object that has one. A host continuing a closed conversation in a new run puts
+ * it there.
+ */
+export function historyOf(input: JsonValue): readonly Message[] {
+  return Predicate.isObject(input) && input.history !== undefined
+    ? Option.getOrElse(decodeHistory(input.history), () => [])
+    : []
+}
+
+/** The lines an agent starts on: any carried `history`, then the input's own message. */
+export function inputToLines(input: JsonValue): Message[] {
+  const line = inputToLine(input)
+
+  return line === null ? [...historyOf(input)] : [...historyOf(input), line]
+}
+
 export function inputToLine(input: JsonValue): Message | null {
   if (input === null) {
     return null

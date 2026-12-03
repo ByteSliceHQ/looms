@@ -3,6 +3,7 @@ import { Predicate } from 'effect'
 import {
   cancel,
   cancelRun,
+  complete,
   createWaitId,
   DEFAULT_DEFINITION_VERSION,
   emit,
@@ -25,8 +26,22 @@ import { STRUCTURED_OUTPUT_TOOL_NAME } from './definitions'
 import { AGENT_DEPTH_ATTRIBUTE, callLlmEffect, executeToolEffect } from './effects'
 import { agentModule } from './scope'
 import { closeOpenToolCalls, insertToolResult } from './transcript'
-import { attachmentsField, inputToLine } from './types'
+import { attachmentsField, inputToLines } from './types'
 import type { AgentState, Message, ToolCall } from './types'
+
+const IDLE_TAG = 'agent-idle'
+
+/** Nothing in flight and no message waiting for a reply: a conversation that could close. */
+function isIdle(state: AgentState): boolean {
+  return (
+    !state.needsLlmCall &&
+    state.executingToolCalls.length === 0 &&
+    state.pendingSpawns.length === 0 &&
+    state.pendingEffects.length === 0 &&
+    state.pendingEmits.length === 0 &&
+    (state.awaitingReply ?? []).length === 0
+  )
+}
 
 function attachToolCall(lines: readonly Message[], toolCall: ToolCall): Message[] {
   const index = lines.findLastIndex((line) => line.role === 'assistant')
@@ -147,8 +162,8 @@ export const agentThread = agentModule.thread<AgentState>({
 
         // SAFETY: event payload input is JSON
         const input = payload.input !== undefined ? payload.input : state.input
-        const line = inputToLine(input)
-        const lines = line ? [line] : state.lines
+        const started = inputToLines(input)
+        const lines = started.length > 0 ? started : state.lines
 
         // A conversation started on a message the caller named awaits the reply to it.
         const messageId =
@@ -210,6 +225,7 @@ export const agentThread = agentModule.thread<AgentState>({
         const message = event.payload.message
         return {
           ...state,
+          closesAt: undefined,
           lines: [...state.lines, message],
           needsLlmCall: wakeIfIdle(state),
           turnsBeforeMessage: state.turn,
@@ -222,6 +238,7 @@ export const agentThread = agentModule.thread<AgentState>({
 
         return {
           ...state,
+          closesAt: event.payload.closesAt,
           awaitingReply: (state.awaitingReply ?? []).filter((id) => !answered.includes(id)),
         }
       }
@@ -565,6 +582,13 @@ export const agentThread = agentModule.thread<AgentState>({
           return state
         }
 
+        // A timer set by an earlier reply is stale once a message has come in since.
+        if (tag.kind === IDLE_TAG) {
+          return tag.deadlineAt === state.closesAt && isIdle(state)
+            ? { ...state, closing: true }
+            : state
+        }
+
         const toolCallId = Predicate.isString(tag.toolCallId) ? tag.toolCallId : undefined
 
         if (!toolCallId) {
@@ -605,6 +629,10 @@ export const agentThread = agentModule.thread<AgentState>({
   },
   effects(state, ctx) {
     const effects: RuntimeEffect[] = []
+
+    if (state.closing === true) {
+      return [complete({ closed: 'idle' })]
+    }
 
     if (state.needsLlmCall) {
       effects.push(
@@ -742,6 +770,16 @@ export const agentThread = agentModule.thread<AgentState>({
 
     for (const childRunId of state.abandonedChildRunIds ?? []) {
       effects.push(cancelRun(childRunId, `cancel_${childRunId}`))
+    }
+
+    if (state.closesAt !== undefined && isIdle(state)) {
+      effects.push(
+        wait({
+          waitId: createWaitId(ctx.threadId, `idle_${state.closesAt}`),
+          on: { timerAt: state.closesAt },
+          tag: { kind: IDLE_TAG, deadlineAt: state.closesAt },
+        }),
+      )
     }
 
     return effects

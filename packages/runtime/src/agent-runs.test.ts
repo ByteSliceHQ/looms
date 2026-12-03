@@ -10,6 +10,7 @@ import {
   asRunTool,
   AGENT_DEPTH_ATTRIBUTE,
   childRunIdFor,
+  conversation,
   COMPACTION_SUMMARY_INSTRUCTIONS,
   defineAgent,
   defineTool,
@@ -17,6 +18,7 @@ import {
   userMessage,
   type LlmAdapter,
   type LlmCompleteArgs,
+  type Message,
 } from '@looms/agent'
 import {
   makeMemoryEventStore,
@@ -739,6 +741,61 @@ describe('agent compaction', () => {
       status: 'answered',
       text: 're: q4',
     })
+
+    await looms.stop()
+  })
+})
+
+describe('conversations that close', () => {
+  test('a conversation idle past idleTimeoutMs completes, and a message before then keeps it open', async () => {
+    const chat = defineAgent({
+      name: 'closing',
+      instructions: 'x',
+      conversational: true,
+      idleTimeoutMs: 300,
+    })
+
+    const { llm } = scripted()
+    const looms = createLooms({ modules: [agent({ definitions: [chat], llm })] })
+    const { runId } = await looms.start(chat, 'hello')
+
+    const first = payloadOf(of(await looms.getEvents(runId), 'agent.reply')[0])
+    expect(first['closesAt']).toBeNumber()
+
+    // A message inside the window: the run stays open, and the earlier timer is spent for nothing.
+    await Bun.sleep(150)
+    await looms.signal(runId, [userMessage({ id: 'm1', content: 'still here' })])
+    await Bun.sleep(200)
+    expect((await looms.getRun(runId)).status).toBe('running')
+
+    await waitFor(async () => (await looms.getRun(runId)).status === 'completed')
+    expect(rootOutput(await looms.getRun(runId))).toEqual({ closed: 'idle' })
+
+    await looms.stop()
+  })
+
+  test('a new run carries an earlier conversation in its input, and keeps carrying it', async () => {
+    const chat = defineAgent({ name: 'carrying', instructions: 'x', conversational: true })
+    const { llm, seen } = scripted()
+    const looms = createLooms({ modules: [agent({ definitions: [chat], llm })] })
+
+    const history: Message[] = [
+      { role: 'user', content: 'my order is A-1042' },
+      { role: 'assistant', content: 'noted' },
+    ]
+
+    const { runId } = await looms.start(chat, { text: 'where is it?', messageId: 'm2', history })
+
+    expect(seen[0]?.messages.slice(1)).toEqual([
+      ...history,
+      { role: 'user', content: 'where is it?' },
+    ])
+
+    expect((await looms.project(runId, conversation)).lines).toEqual([
+      ...history,
+      { role: 'user', content: 'where is it?' },
+      { role: 'assistant', content: 're: where is it?' },
+    ])
 
     await looms.stop()
   })

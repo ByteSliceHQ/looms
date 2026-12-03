@@ -57,8 +57,17 @@ export LOOMS_MODEL=your-provider-model-id`}</CodeBlock>
         the same <code>id</code> is appended once. Every exchange ends with a durable{' '}
         <code>agent.reply</code> event: its <code>status</code> is <code>answered</code>,{' '}
         <code>stopped</code>, or <code>failed</code>, and its <code>answered</code> list names the
-        message ids it covers, so a caller can wait for the reply to its own message. For long
-        conversations, decide how much history to send to the model and when to summarize it.
+        message ids it covers, so a caller can wait for the reply to its own message. A long
+        conversation is summarized by the agent's model once a call's input reaches{' '}
+        <code>compactAt</code>, and when the model reports an overflow.
+      </p>
+      <p>
+        A conversation stays open until it is cancelled, unless the agent sets{' '}
+        <code>idleTimeoutMs</code>: then each reply carries <code>closesAt</code>, and the run
+        completes with <code>{"{ closed: 'idle' }"}</code> if no message arrives by then. A signal
+        to the completed run fails with <code>RunTerminalError</code>. To carry on, start a new run
+        whose input has the earlier conversation in <code>history</code>, for example the old run's{' '}
+        <code>conversation</code> projection: the agent starts on those messages, then the new one.
       </p>
       <CodeBlock lang="ts">{`import { userMessage } from '@swirls/looms/agent'
 

@@ -7,7 +7,7 @@ import {
   ConversationSchema,
   addTokenTotals,
   AgentRepliesSchema,
-  inputToLine,
+  inputToLines,
   TokenTotalsSchema,
   TurnActivitySchema,
   type Message,
@@ -40,9 +40,7 @@ export const conversation = agentModule.projection({
           return state
         }
 
-        const first = inputToLine(event.payload.input ?? null)
-
-        return first === null ? state : { ...state, lines: [first, ...state.lines] }
+        return { ...state, lines: [...inputToLines(event.payload.input ?? null), ...state.lines] }
       }
 
       case 'agent.message.received':

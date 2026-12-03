@@ -1,4 +1,4 @@
-import { Data, Duration, Effect, Predicate, Schema } from 'effect'
+import { Clock, Data, Duration, Effect, Predicate, Schema } from 'effect'
 
 import {
   type LoomsIds,
@@ -294,10 +294,28 @@ function runCallLlm(args: {
     const countedTurn = definition.conversational ? args.messageTurn : turn
     const replyTo = args.awaitingReply.at(-1)
 
+    /** When a conversation that hears nothing more after a reply given at `now` closes. */
+    const closingAfter = (now: number): number | undefined =>
+      definition.conversational &&
+      definition.idleTimeoutMs !== undefined &&
+      definition.idleTimeoutMs > 0
+        ? now + definition.idleTimeoutMs
+        : undefined
+
+    const startedAt = yield* Clock.currentTimeMillis
+
     /** The reply that ends this exchange without an answer. */
     const unanswered = (error: string): EventInputOf<AgentEvent> => ({
       type: 'agent.reply',
-      payload: { turn, status: 'failed', text: '', answered: args.awaitingReply, replyTo, error },
+      payload: {
+        turn,
+        status: 'failed',
+        text: '',
+        answered: args.awaitingReply,
+        replyTo,
+        error,
+        closesAt: closingAfter(startedAt),
+      },
       threadId,
     })
 
@@ -542,6 +560,7 @@ function runCallLlm(args: {
 
     if (endsExchange) {
       const answer = structuredOutput ?? result.output
+      const repliedAt = yield* Clock.currentTimeMillis
 
       events.push({
         type: 'agent.reply',
@@ -552,6 +571,7 @@ function runCallLlm(args: {
           answered: args.awaitingReply,
           replyTo,
           output: answer,
+          closesAt: closingAfter(repliedAt),
         },
         threadId,
       })
