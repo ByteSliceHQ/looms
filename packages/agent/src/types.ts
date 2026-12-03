@@ -102,6 +102,28 @@ export function addTokenTotals(totals: TokenTotals, usage: TokenUsage): TokenTot
   }
 }
 
+/** One reply, as the `agentReplies` projection keeps it. */
+export const ReplySummarySchema = Schema.Struct({
+  turn: Schema.Finite,
+  seq: Schema.Finite,
+  status: Schema.Literals(['answered', 'stopped', 'failed']),
+  text: Schema.String,
+  output: Schema.optional(Schema.Json),
+  error: Schema.optional(Schema.String),
+})
+export type ReplySummary = Schema.Schema.Type<typeof ReplySummarySchema>
+
+/**
+ * The replies of a run's root agent: the latest, and each by the message id it answered, so a
+ * host that sent a message can read its answer without replaying the run.
+ */
+export const AgentRepliesSchema = Schema.Struct({
+  rootThreadId: Schema.optional(Schema.String),
+  last: Schema.NullOr(ReplySummarySchema),
+  byMessage: Schema.Record(Schema.String, ReplySummarySchema),
+})
+export type AgentReplies = Schema.Schema.Type<typeof AgentRepliesSchema>
+
 export const TurnActivitySchema = Schema.Struct({
   rootThreadId: Schema.NullOr(Schema.String),
   active: Schema.Boolean,

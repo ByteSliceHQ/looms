@@ -4,6 +4,7 @@ import { Effect, Predicate } from 'effect'
 
 import {
   agent,
+  agentReplies,
   foldAgentConversation,
   asEffectsTool,
   asRunTool,
@@ -104,6 +105,10 @@ describe('agent replies', () => {
       answered: ['msg_1'],
       replyTo: 'msg_1',
     })
+
+    const kept = await looms.project(runId, agentReplies)
+    expect(kept.byMessage['msg_1']).toMatchObject({ status: 'answered', text: 're: q1' })
+    expect(kept.last?.text).toBe('re: q1')
 
     expect((await looms.getRun(runId)).status).toBe('running')
     await looms.stop()

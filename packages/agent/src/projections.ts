@@ -6,6 +6,7 @@ import {
   attachmentsField,
   ConversationSchema,
   addTokenTotals,
+  AgentRepliesSchema,
   inputToLine,
   TokenTotalsSchema,
   TurnActivitySchema,
@@ -181,5 +182,49 @@ export const tokenUsage = agentModule.projection({
     }
 
     return addTokenTotals(state, usage)
+  },
+})
+
+/** The root agent's replies: the latest, and each by the message it answered. */
+export const agentReplies = agentModule.projection({
+  name: 'agentReplies',
+  shape: AgentRepliesSchema,
+  initialState: { last: null, byMessage: {} },
+  reduce(state, event) {
+    if (event.type === 'runtime.run.started') {
+      const rootThreadId = event.payload.rootThreadId
+      return Predicate.isString(rootThreadId) ? { ...state, rootThreadId } : state
+    }
+
+    if (event.type !== 'agent.reply') {
+      return state
+    }
+
+    if (
+      state.rootThreadId !== undefined &&
+      event.threadId !== null &&
+      event.threadId !== state.rootThreadId
+    ) {
+      return state
+    }
+
+    const reply = event.payload
+
+    const summary = {
+      turn: reply.turn,
+      seq: event.seq,
+      status: reply.status,
+      text: reply.text,
+      output: reply.output,
+      error: reply.error,
+    }
+
+    const byMessage = { ...state.byMessage }
+
+    for (const messageId of reply.answered) {
+      byMessage[messageId] = summary
+    }
+
+    return { ...state, last: summary, byMessage }
   },
 })

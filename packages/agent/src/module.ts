@@ -16,7 +16,7 @@ import {
   type LlmRetryPolicy,
   type StubLlmPolicy,
 } from './llm'
-import { conversation, tokenUsage, turnActivity } from './projections'
+import { agentReplies, conversation, tokenUsage, turnActivity } from './projections'
 import { agentModule } from './scope'
 import {
   agentSessionMessageEvents,
@@ -71,6 +71,7 @@ export function agent(options: AgentModuleOptions = {}) {
       executeTool: executeToolEffect,
     },
     projections: {
+      agentReplies,
       conversation,
       tokenUsage,
       turnActivity,
