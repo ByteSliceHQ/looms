@@ -4,9 +4,9 @@ import {
   agent,
   conversation,
   defineAgent,
-  defineAgentSession,
+  defineInbox,
   defineTool,
-  sendAgentSessionMessage,
+  sendInboxMessage,
   stepCountIs,
   stopAgentTurn,
   userMessage,
@@ -133,14 +133,14 @@ describe('conversational agent turns', () => {
     await looms.stop()
   })
 
-  test('stopAgentTurn() without a thread id aborts the active turn of an agent session', async () => {
-    const assistant = defineAgent({ name: 'session-chat', instructions: 'x' })
-    const session = defineAgentSession({ name: 'chat-session', agent: assistant })
+  test('stopAgentTurn() without a thread id aborts the active turn of an inbox', async () => {
+    const assistant = defineAgent({ name: 'inbox-chat', instructions: 'x' })
+    const inbox = defineInbox({ name: 'chat-inbox', agent: assistant })
     const { llm, probe } = streamingLlm()
-    const looms = createLooms({ modules: [agent({ definitions: [assistant, session], llm })] })
+    const looms = createLooms({ modules: [agent({ definitions: [assistant, inbox], llm })] })
 
-    const { runId } = await looms.start(session)
-    const stoppedTurn = sendAgentSessionMessage(looms, runId, 'msg-1', 'q1')
+    const { runId } = await looms.start(inbox)
+    const stoppedTurn = sendInboxMessage(looms, runId, 'msg-1', 'q1')
     await waitFor(() => probe.streaming === 1)
     const stopped = await looms.signal(runId, [stopAgentTurn()])
     await stoppedTurn

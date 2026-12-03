@@ -6,7 +6,7 @@ import {
   asEffectsTool,
   asEvaluatorTool,
   defineAgent,
-  defineAgentSession,
+  defineInbox,
   defineTool,
 } from '@swirls/looms/agent'
 import { gate } from '@swirls/looms/approval'
@@ -433,22 +433,22 @@ export const assistant = defineAgent({
   ],
 })
 
-const sessionResponder = defineAgent({
-  name: 'session-responder',
-  description: 'Replies to the current session message',
+const inboxResponder = defineAgent({
+  name: 'inbox-responder',
+  description: 'Replies to the current inbox message',
   input: z.object({ text: z.string() }),
-  instructions: 'Reply to the current session message.',
+  instructions: 'Reply to the current inbox message.',
   runTurn: ({ input }) => ({
-    message: { role: 'assistant', content: `Session reply: ${input.text}` },
+    message: { role: 'assistant', content: `Inbox reply: ${input.text}` },
     done: true,
     output: { text: input.text },
   }),
 })
 
-export const assistantSession = defineAgentSession({
-  name: 'assistant-session',
+export const assistantInbox = defineInbox({
+  name: 'assistant-inbox',
   description: 'Durable mailbox with follow-up, steer, and next-turn delivery',
-  agent: sessionResponder,
+  agent: inboxResponder,
   idleTimeoutMs: 30 * 60 * 1_000,
 })
 
@@ -482,8 +482,8 @@ export const definitions = [
   triageRefund,
   pipeline,
   assistant,
-  sessionResponder,
-  assistantSession,
+  inboxResponder,
+  assistantInbox,
   pulse,
   pulseSchedule,
 ] as const
