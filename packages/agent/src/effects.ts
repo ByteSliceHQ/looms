@@ -509,7 +509,8 @@ function runCallLlm(args: {
     }
 
     if (completeThread) {
-      const output = structuredOutput ?? result.output ?? { text: result.message.content }
+      const text = result.message.content
+      const output = structuredOutput ?? result.output ?? (definition.outputText ? text : { text })
 
       events.push({
         type: 'runtime.thread.completed',

@@ -278,6 +278,11 @@ export interface AgentDefinition<
   readonly maxTurns?: number
   /** Keep the run open after a reply so the next user message starts another turn. */
   readonly conversational?: boolean
+  /**
+   * Complete with the reply's text as the thread's output, instead of `{ text }`, when the agent
+   * has no structured output. For a host that uses an agent's answer as a plain string.
+   */
+  readonly outputText?: boolean
   readonly stopWhen?: StopWhen
   runTurn?(
     ctx: AgentTurnContext<TInput>,
