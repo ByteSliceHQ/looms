@@ -141,6 +141,11 @@ export function dispatchEffect(
               input: eff.input,
               idempotencyKey: eff.runId,
               close: eff.close,
+              // What the launch adds is laid over the attributes the child would inherit.
+              attributes:
+                eff.attributes === undefined
+                  ? undefined
+                  : { ...effCtx.attributes, ...eff.attributes },
             })
             .pipe(Effect.map(() => []))
 

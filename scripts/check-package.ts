@@ -183,6 +183,7 @@ try {
     '@swirls/looms/actor',
     '@swirls/looms/agent',
     '@swirls/looms/agent/debugger',
+    '@swirls/looms/agent/react',
     '@swirls/looms/ai-vercel',
     '@swirls/looms/approval',
     '@swirls/looms/approval/debugger',

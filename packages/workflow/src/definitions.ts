@@ -53,7 +53,15 @@ export interface WorkflowNodeContext<TInput = JsonValue> {
   readonly results: { [nodeId: string]: JsonValue | null }
   /** Set when a `loop` node is re-run after one of its iterations completed. */
   readonly iteration: WorkflowIteration | undefined
-  spawn(child: WorkflowChild, input: JsonValue): NodeResult
+  /**
+   * Run one child and finish with its output. `execution` overrides the workflow's
+   * `childExecution` for this child alone: `run` launches it as a run of its own.
+   */
+  spawn(
+    child: WorkflowChild,
+    input: JsonValue,
+    options?: { readonly execution?: 'thread' | 'run' },
+  ): NodeResult
   sleep(ms: number): NodeResult
   effects(effects: RuntimeEffect[]): NodeResult
   /** Run one child per item, one at a time, and finish with the ordered outputs. */
@@ -76,6 +84,7 @@ export type NodeResult =
       version: string
       input: JsonValue
       childThreadId?: string
+      execution?: 'thread' | 'run'
     }
   | { type: 'sleep'; ms: number }
   | { type: 'effects'; effects: RuntimeEffect[] }
@@ -247,7 +256,10 @@ export function nodeResultBuilders(): Pick<
   'spawn' | 'sleep' | 'effects' | 'map' | 'fanout' | 'loop'
 > {
   return {
-    spawn: (child, input) => ({ type: 'spawn', ...childRef(child), input }),
+    spawn: (child, input, options) =>
+      options?.execution === undefined
+        ? { type: 'spawn', ...childRef(child), input }
+        : { type: 'spawn', ...childRef(child), input, execution: options.execution },
     sleep: (ms) => ({ type: 'sleep', ms }),
     effects: (effects) => ({ type: 'effects', effects }),
     map: (child, items) => iterations(child, items, 1),

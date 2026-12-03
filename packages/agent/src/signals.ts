@@ -10,6 +10,11 @@ import type { AgentMessageDelivery, AgentSessionActiveTurn } from './types'
 const UserMessageInputSchema = Schema.Struct({
   content: Schema.String,
   attachments: Schema.optional(Schema.Array(AttachmentSchema)),
+  /**
+   * The caller's id for the message. A message sent again under the same id is appended once,
+   * and the `agent.reply` that answers it lists the id in `answered`.
+   */
+  id: Schema.optional(Schema.String),
 })
 
 const SteerInputSchema = Schema.Struct({
@@ -24,13 +29,20 @@ const CancelAgentTurnInputSchema = Schema.Struct({
 
 /**
  * Build the `agent.message.received` event for a conversational agent.
- * Send it with `looms.signal(runId, [userMessage({ content: 'Also greet Maya' })])`.
+ * Send it with `looms.signal(runId, [userMessage({ id: 'msg_1', content: 'Also greet Maya' })])`,
+ * and wait for the `agent.reply` whose `answered` holds `msg_1`.
  */
 export const userMessage = agentModule.signal({
   description: 'Append a user message to a conversational agent.',
   input: UserMessageInputSchema,
-  build: ({ content, attachments }) =>
-    agentModule.input('message.received', { message: userLine(content, attachments) }),
+  build: ({ content, attachments, id }) =>
+    id === undefined
+      ? agentModule.input('message.received', { message: userLine(content, attachments) })
+      : agentModule.input(
+          'message.received',
+          { message: userLine(content, attachments), messageId: id },
+          { idempotencyKey: `agent-message:${id}` },
+        ),
 })
 
 /**

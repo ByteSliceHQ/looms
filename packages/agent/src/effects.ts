@@ -1,4 +1,4 @@
-import { Data, Effect, Predicate, Schema } from 'effect'
+import { Data, Duration, Effect, Predicate, Schema } from 'effect'
 
 import {
   type LoomsIds,
@@ -21,10 +21,11 @@ import {
   type AgentRunContext,
   type AgentToolResolutionContext,
   type AgentTurnResult,
+  type EffectsToolContext,
   type ToolLike,
 } from './definitions'
 import { AgentDefinitionsTag } from './definitions-store'
-import { LlmTag, type LlmError } from './llm'
+import { type LlmError, llmRetryDelay, LlmRetryTag, LlmTag, type LlmRetryPolicy } from './llm'
 import { agentModule, type AgentEvent } from './scope'
 import { toolSpecs } from './tool-schema'
 import { MessageSchema, ToolCallSchema, type Message, type ToolCall } from './types'
@@ -42,6 +43,8 @@ const CallLlmInput = Schema.Struct({
   structuredOutput: Schema.optional(Schema.NullOr(Schema.Json)),
   alreadyCompacted: Schema.optional(Schema.Boolean),
   consumedSteerMessageIds: Schema.optional(Schema.Array(Schema.String)),
+  /** Ids of the messages that arrived since the last reply, oldest first. */
+  awaitingReply: Schema.optional(Schema.Array(Schema.String)),
 })
 
 const ExecuteToolInput = Schema.Struct({
@@ -73,6 +76,76 @@ class AgentExecutionError extends Data.TaggedError('AgentExecutionError')<{
 
 function findTool(tools: ToolLike[], name: string): ToolLike | undefined {
   return tools.find((tool) => tool.name === name)
+}
+
+/**
+ * The run attribute that carries how deep in a chain of agents a run started by a tool is, so the
+ * subagent depth limit holds across runs as `agent.lineage` holds it across threads.
+ */
+export const AGENT_DEPTH_ATTRIBUTE = 'looms.agentDepth'
+
+/** The depth a run's attributes carry, or 0. */
+export function depthFromAttributes(attributes: { readonly [key: string]: string }): number {
+  const depth = Number(attributes[AGENT_DEPTH_ATTRIBUTE] ?? '0')
+
+  return Number.isInteger(depth) && depth > 0 ? depth : 0
+}
+
+/** The id of the run a tool call launches, the same however often the call is delivered. */
+export function childRunIdFor(ids: LoomsIds, runId: string, toolCallId: string): string {
+  return ids.derive('run', [runId, 'tool', toolCallId])
+}
+
+/** The instructions for one turn: the definition's string, or what its function builds. */
+function instructionsFor(
+  definition: AgentDefinition,
+  ctx: AgentRunContext & { readonly turn: number; readonly input: JsonValue },
+): Effect.Effect<string, AgentExecutionError> {
+  const instructions = definition.instructions
+
+  if (Predicate.isString(instructions)) {
+    return Effect.succeed(instructions)
+  }
+
+  return Effect.tryPromise({
+    try: () => Promise.resolve(instructions(ctx)),
+    catch: (cause) => new AgentExecutionError('build instructions', cause),
+  })
+}
+
+/**
+ * Makes the model call again after a transient failure, as the policy allows. A call the adapter
+ * marked not retryable, a context overflow (compaction answers that) and an aborted call fail at once.
+ */
+function retryingCall<A>(
+  call: () => Effect.Effect<A, LlmError | AgentExecutionError>,
+  policy: LlmRetryPolicy,
+  signal: AbortSignal,
+  onRetry: (attempt: number, error: LlmError, delayMs: number) => Promise<void>,
+): Effect.Effect<A, LlmError | AgentExecutionError> {
+  const attempt = (n: number): Effect.Effect<A, LlmError | AgentExecutionError> =>
+    call().pipe(
+      Effect.catchTag('LlmError', (error) => {
+        const retry =
+          error.retryable &&
+          !signal.aborted &&
+          !isContextOverflowError(error) &&
+          n < Math.max(1, policy.maxAttempts)
+
+        if (!retry) {
+          return Effect.fail(error)
+        }
+
+        const delayMs = llmRetryDelay(policy, n, error.retryAfterMs)
+
+        return Effect.promise(() => onRetry(n, error, delayMs)).pipe(
+          Effect.andThen(Effect.sleep(Duration.millis(delayMs))),
+          Effect.andThen(attempt(n + 1)),
+        )
+      }),
+    )
+
+  return attempt(1)
 }
 
 /** Static tools, then `resolveTools`, then `submit_output` when the agent declares an output. */
@@ -141,6 +214,7 @@ export const callLlmEffect = agentModule.effect({
       structuredOutput: input.structuredOutput ?? null,
       alreadyCompacted: input.alreadyCompacted ?? false,
       consumedSteerMessageIds: [...(input.consumedSteerMessageIds ?? [])],
+      awaitingReply: [...(input.awaitingReply ?? [])],
       run: {
         runId: ctx.runId,
         threadId: ctx.threadId,
@@ -164,6 +238,7 @@ function runCallLlm(args: {
   structuredOutput: JsonValue | null
   alreadyCompacted: boolean
   consumedSteerMessageIds: string[]
+  awaitingReply: string[]
   run: AgentRunContext
   threadId: string
   ids: LoomsIds
@@ -172,7 +247,7 @@ function runCallLlm(args: {
 }): Effect.Effect<
   ReadonlyArray<EventInputOf<AgentEvent>>,
   AgentExecutionError | LlmError | DefinitionResolveError,
-  LlmTag | AgentDefinitionsTag
+  LlmTag | LlmRetryTag | AgentDefinitionsTag
 > {
   return Effect.gen(function* () {
     const {
@@ -190,6 +265,7 @@ function runCallLlm(args: {
 
     const agents = yield* AgentDefinitionsTag
     const llm = yield* LlmTag
+    const retry = yield* LlmRetryTag
 
     const definition = definitionName
       ? yield* agents.resolve(definitionName, definitionVersion)
@@ -209,22 +285,41 @@ function runCallLlm(args: {
     // sees) count the turns spent answering one message. Any other agent runs one task and
     // counts every turn against it.
     const countedTurn = definition.conversational ? args.messageTurn : turn
+    const replyTo = args.awaitingReply.at(-1)
+
+    /** The reply that ends this exchange without an answer. */
+    const unanswered = (error: string): EventInputOf<AgentEvent> => ({
+      type: 'agent.reply',
+      payload: { turn, status: 'failed', text: '', answered: args.awaitingReply, replyTo, error },
+      threadId,
+    })
+
+    /**
+     * A conversation outlives a reply it could not give: it says so and waits for the next
+     * message. Any other agent fails, since its one task cannot be done.
+     */
+    const cannotAnswer = (error: string): EventInputOf<AgentEvent>[] =>
+      definition.conversational
+        ? [unanswered(error), { type: 'agent.turn.settled', payload: { turn }, threadId }]
+        : [
+            unanswered(error),
+            { type: 'runtime.thread.failed', payload: { threadId, error }, threadId },
+          ]
 
     if (countedTurn > (definition.maxTurns ?? 20)) {
+      // The turn is spent even though no model was asked, so the next message starts a new one.
       return [
-        {
-          type: 'runtime.thread.failed',
-          payload: { threadId, error: `Max turns exceeded (${definition.maxTurns ?? 20})` },
-          threadId,
-        },
+        { type: 'agent.turn.started', payload: { turn, messageCount: messages.length }, threadId },
+        ...cannotAnswer(`Max turns exceeded (${definition.maxTurns ?? 20})`),
       ]
     }
 
     const tools = yield* agentTools(definition, { ...args.run, turn, input, ids: args.ids })
+    const base = yield* instructionsFor(definition, { ...args.run, turn, input })
 
     const instructions = definition.output
-      ? `${definition.instructions}\n\n${buildStructuredOutputInstructions(STRUCTURED_OUTPUT_TOOL_NAME)}`
-      : definition.instructions
+      ? `${base}\n\n${buildStructuredOutputInstructions(STRUCTURED_OUTPUT_TOOL_NAME)}`
+      : base
 
     const turnCtx = {
       threadId,
@@ -261,30 +356,43 @@ function runCallLlm(args: {
         })
       }
 
-      return llm.complete({
-        model: definition.model,
-        agent: { name: definition.name, version: definition.version },
-        turn,
-        input,
-        instructions,
-        messages: [{ role: 'system', content: instructions }, ...turnMessages],
-        tools,
-        toolSpecs: toolSpecs(tools),
-        run: args.run,
+      return retryingCall(
+        () =>
+          llm.complete({
+            model: definition.model,
+            settings: definition.settings,
+            agent: { name: definition.name, version: definition.version },
+            turn,
+            input,
+            instructions,
+            messages: [{ role: 'system', content: instructions }, ...turnMessages],
+            tools,
+            toolSpecs: toolSpecs(tools),
+            run: args.run,
+            signal,
+            onTextDelta: (delta) =>
+              emit({
+                type: 'agent.turn.text_delta',
+                payload: { turn, delta },
+                threadId,
+                ephemeral: true,
+              }),
+          }),
+        retry,
         signal,
-        onTextDelta: (delta) =>
+        (attempt, error, delayMs) =>
           emit({
-            type: 'agent.turn.text_delta',
-            payload: { turn, delta },
+            type: 'agent.turn.retrying',
+            payload: { turn, attempt, error: error.message, delayMs },
             threadId,
             ephemeral: true,
           }),
-      })
+      )
     }
 
     let currentMessages = turnCtx.messages
 
-    const result = yield* executeTurn(currentMessages).pipe(
+    const attempted = yield* executeTurn(currentMessages).pipe(
       Effect.matchEffect({
         onFailure: (err) => {
           if (isContextOverflowError(err) && !args.alreadyCompacted) {
@@ -327,7 +435,19 @@ function runCallLlm(args: {
         },
         onSuccess: (res) => Effect.succeed(res),
       }),
+      Effect.map((res) => ({ ok: true as const, res })),
+      // A model that cannot be reached ends the exchange. An aborted call is the turn being
+      // abandoned: it fails as before, and nothing it returns is kept.
+      Effect.catchTag('LlmError', (error) =>
+        signal.aborted ? Effect.fail(error) : Effect.succeed({ ok: false as const, error }),
+      ),
     )
+
+    if (!attempted.ok) {
+      return [...events, ...cannotAnswer(`Model call failed: ${attempted.error.message}`)]
+    }
+
+    const result = attempted.res
 
     const toolCalls = result.toolCalls ?? result.message.toolCalls ?? []
 
@@ -352,11 +472,7 @@ function runCallLlm(args: {
     if (result.usage) {
       events.push({
         type: 'agent.turn.usage',
-        payload: {
-          turn,
-          input: result.usage.input,
-          output: result.usage.output,
-        },
+        payload: { turn, ...result.usage },
         threadId,
       })
     }
@@ -371,7 +487,25 @@ function runCallLlm(args: {
       }
     }
 
-    const completeThread = !definition.conversational && (shouldStop || toolCalls.length === 0)
+    const endsExchange = shouldStop === true || toolCalls.length === 0
+    const completeThread = !definition.conversational && endsExchange
+
+    if (endsExchange) {
+      const answer = structuredOutput ?? result.output
+
+      events.push({
+        type: 'agent.reply',
+        payload: {
+          turn,
+          status: 'answered',
+          text: result.message.content,
+          answered: args.awaitingReply,
+          replyTo,
+          output: answer,
+        },
+        threadId,
+      })
+    }
 
     if (completeThread) {
       const output = structuredOutput ?? result.output ?? { text: result.message.content }
@@ -484,10 +618,32 @@ export const executeToolEffect = agentModule.effect({
             ]
           }
 
+          const toolCallId = input.toolCall.id
+
           const result = yield* Effect.tryPromise({
             try: () =>
               Promise.resolve(
-                tool.handler(validated.value, { ...run, turn: input.turn, signal: ctx.signal }),
+                tool.handler(validated.value, {
+                  ...run,
+                  turn: input.turn,
+                  signal: ctx.signal,
+                  toolCallId,
+                  effectId: ctx.effectId,
+                  ids: ctx.ids,
+                  progress: (update) =>
+                    ctx.emit({
+                      type: 'agent.tool.progress',
+                      payload: {
+                        turn: input.turn,
+                        toolCallId,
+                        name: input.toolCall.name,
+                        message: update.message,
+                        data: update.data,
+                      },
+                      threadId,
+                      ephemeral: true,
+                    }),
+                }),
               ),
             catch: (cause) => new AgentExecutionError(`run tool ${tool.name}`, cause),
           }).pipe(
@@ -513,7 +669,7 @@ export const executeToolEffect = agentModule.effect({
         }
 
         case 'thread': {
-          const depth = input.depth ?? 0
+          const depth = Math.max(input.depth ?? 0, depthFromAttributes(ctx.attributes))
 
           if (depth >= TEAM_MEMBER_MAX_DEPTH) {
             return [
@@ -552,6 +708,9 @@ export const executeToolEffect = agentModule.effect({
 
           const childInput = tool.mapInput ? tool.mapInput(validated.value) : validated.value
           const childThreadId = ctx.ids.create('thread')
+
+          const asRun = tool.execution === 'run'
+
           return [
             {
               type: 'agent.spawn.requested',
@@ -563,6 +722,10 @@ export const executeToolEffect = agentModule.effect({
                 input: childInput,
                 toolCallId: input.toolCall.id,
                 depth: depth + 1,
+                execution: tool.execution,
+                childRunId: asRun
+                  ? childRunIdFor(ctx.ids, ctx.runId, input.toolCall.id)
+                  : undefined,
               },
               threadId,
             },
@@ -595,19 +758,23 @@ export const executeToolEffect = agentModule.effect({
             ]
           }
 
-          const effects = tool.effects(validated.value)
+          const effectsCtx: EffectsToolContext = {
+            ...run,
+            turn: input.turn,
+            toolCallId: input.toolCall.id,
+            ids: ctx.ids,
+          }
+
+          const effects = tool.effects(validated.value, effectsCtx)
+          const waitOn = Predicate.isFunction(tool.waitOn) ? tool.waitOn(effectsCtx) : tool.waitOn
+
           return [
             {
               type: 'agent.effects.requested',
               payload: {
                 toolCallId: input.toolCall.id,
                 effects,
-                waitOn: tool.waitOn
-                  ? {
-                      type: tool.waitOn.type,
-                      match: tool.waitOn.match,
-                    }
-                  : undefined,
+                waitOn: waitOn ? { type: waitOn.type, match: waitOn.match } : undefined,
               },
               threadId,
             },

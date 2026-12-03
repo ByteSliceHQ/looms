@@ -362,7 +362,15 @@ function nodeResultEvents(
             ? nodeChildWorkflowId(threadId, nodeId, attempt, ids)
             : ids.create('thread'))
 
-        return spawnRequested(definition, run, childThreadId, result, result.input)
+        return spawnRequested(
+          definition,
+          run,
+          childThreadId,
+          result,
+          result.input,
+          null,
+          result.execution,
+        )
       }
 
       case 'sleep': {
@@ -459,7 +467,10 @@ function spawnRequested(
   child: { readonly kind: string; readonly name: string; readonly version: string },
   input: JsonValue,
   loopIndex: number | null = null,
+  execution?: 'thread' | 'run',
 ): WorkflowEvents {
+  const policy = childPolicy(definition)
+
   return [
     {
       type: 'workflow.spawn.requested',
@@ -472,7 +483,8 @@ function spawnRequested(
         definitionVersion: child.version,
         input,
         loopIndex,
-        ...childPolicy(definition),
+        ...policy,
+        execution: execution ?? policy.execution,
       },
       threadId: run.threadId,
     },

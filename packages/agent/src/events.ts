@@ -6,6 +6,8 @@ import { AttachmentSchema, MessageSchema, TokenUsageSchema, ToolCallSchema } fro
 
 export const AgentMessageReceivedPayloadSchema = Schema.Struct({
   message: MessageSchema,
+  /** The caller's id for the message. The `agent.reply` that answers it names it in `answered`. */
+  messageId: Schema.optional(Schema.String),
 })
 
 export const AgentTurnStartedPayloadSchema = Schema.Struct({
@@ -21,6 +23,17 @@ export const AgentTurnSettledPayloadSchema = Schema.Struct({
 export const AgentTurnTextDeltaPayloadSchema = Schema.Struct({
   turn: Schema.Finite,
   delta: Schema.String,
+})
+
+/**
+ * Ephemeral: the model call failed for a transient reason and is made again after `delayMs`.
+ * Text this turn streamed before it is void.
+ */
+export const AgentTurnRetryingPayloadSchema = Schema.Struct({
+  turn: Schema.Finite,
+  attempt: Schema.Finite,
+  error: Schema.String,
+  delayMs: Schema.Finite,
 })
 
 export const AgentMessageEventPayloadSchema = Schema.Struct({
@@ -40,6 +53,33 @@ export const AgentToolResultPayloadSchema = Schema.Struct({
   name: Schema.String,
   result: Schema.NullOr(Schema.Json),
   error: Schema.NullOr(Schema.String),
+})
+
+/** Ephemeral: what a running tool reports before its result, such as a step or a percentage. */
+export const AgentToolProgressPayloadSchema = Schema.Struct({
+  turn: Schema.Finite,
+  toolCallId: Schema.String,
+  name: Schema.String,
+  message: Schema.optional(Schema.String),
+  data: Schema.optional(Schema.Json),
+})
+
+export const AgentReplyStatusSchema = Schema.Literals(['answered', 'stopped', 'failed'])
+
+/**
+ * The end of one exchange: the agent answered, its turn was stopped, or it could not answer.
+ * A conversational agent stays open after any of them. `answered` lists the ids of the messages
+ * this reply covers, in the order they arrived, and `replyTo` is the latest of them, for a wait
+ * that matches one message. `output` is the structured output when the agent declares one.
+ */
+export const AgentReplyPayloadSchema = Schema.Struct({
+  turn: Schema.Finite,
+  status: AgentReplyStatusSchema,
+  text: Schema.String,
+  answered: Schema.Array(Schema.String),
+  replyTo: Schema.optional(Schema.String),
+  output: Schema.optional(Schema.Json),
+  error: Schema.optional(Schema.String),
 })
 
 export const AgentSteeredPayloadSchema = Schema.Struct({
@@ -97,6 +137,10 @@ export const AgentSpawnRequestedPayloadSchema = Schema.Struct({
   toolCallId: Schema.String,
   input: Schema.Json,
   depth: Schema.optional(Schema.Finite),
+  /** `run` launches the child as a run of its own instead of a thread of this run. */
+  execution: Schema.optional(Schema.Literals(['thread', 'run'])),
+  /** The child run's id, derived from this run and the tool call, when `execution` is `run`. */
+  childRunId: Schema.optional(Schema.String),
 })
 
 /** Sent by a parent agent to a team member it spawned, so the depth limit survives nesting. */
@@ -123,6 +167,10 @@ export const AgentTurnUsagePayloadSchema = Schema.Struct({
   turn: Schema.Finite,
   input: Schema.Finite,
   output: Schema.Finite,
+  cacheRead: Schema.optional(Schema.Finite),
+  cacheWrite: Schema.optional(Schema.Finite),
+  reasoning: Schema.optional(Schema.Finite),
+  model: Schema.optional(Schema.String),
 })
 
 export const AgentEffectsRequestedPayloadSchema = Schema.Struct({
@@ -141,9 +189,12 @@ export const agentCatalog = defineEventCatalog('agent', {
   'turn.started': AgentTurnStartedPayloadSchema,
   'turn.settled': AgentTurnSettledPayloadSchema,
   'turn.text_delta': AgentTurnTextDeltaPayloadSchema,
+  'turn.retrying': AgentTurnRetryingPayloadSchema,
   message: AgentMessageEventPayloadSchema,
   'tool_call.requested': AgentToolCallRequestedPayloadSchema,
   'tool.result': AgentToolResultPayloadSchema,
+  'tool.progress': AgentToolProgressPayloadSchema,
+  reply: AgentReplyPayloadSchema,
   steered: AgentSteeredPayloadSchema,
   'turn.stopped': AgentTurnStoppedPayloadSchema,
   'session.message.submitted': AgentSessionMessageSubmittedPayloadSchema,

@@ -1,5 +1,5 @@
 import type { StandardSchemaV1 } from '@standard-schema/spec'
-import type { Schema } from 'effect'
+import { Predicate, type Schema } from 'effect'
 
 import {
   DEFAULT_DEFINITION_VERSION,
@@ -12,7 +12,7 @@ import {
 } from '@looms/core'
 
 import type { StopWhen } from './stop-when'
-import type { Message, ToolCall } from './types'
+import type { Message, TokenUsage, ToolCall } from './types'
 
 export const TEAM_MEMBER_MAX_DEPTH = 3 as const
 
@@ -98,9 +98,36 @@ export interface AgentRunContext {
   readonly secrets: SecretContext
 }
 
+/** What a running tool may report before its result, shown live as `agent.tool.progress`. */
+export interface ToolProgress {
+  readonly message?: string
+  readonly data?: JsonValue
+}
+
 export interface ToolContext extends AgentRunContext {
   readonly turn: number
   readonly signal?: AbortSignal
+  /** The model's id for this call. Stable across attempts, so it can key an idempotent write. */
+  readonly toolCallId: string
+  /** The effect running this call. A lost attempt runs again under the same id. */
+  readonly effectId: string
+  /** The id format the host was configured with. */
+  readonly ids: LoomsIds
+  /** Reports progress live. It is ephemeral: it reaches subscribers and is not folded. */
+  progress(update: ToolProgress): Promise<void>
+}
+
+/** What an effects tool sees when it builds its effects and its wait. */
+export interface EffectsToolContext extends AgentRunContext {
+  readonly turn: number
+  readonly toolCallId: string
+  readonly ids: LoomsIds
+}
+
+/** The event an effects tool waits on; the event that satisfies it is the tool's result. */
+export interface EffectsToolWait {
+  readonly type: string | readonly string[]
+  readonly match?: JsonValue
 }
 
 export interface FunctionTool<
@@ -115,6 +142,14 @@ export interface FunctionTool<
   handler(input: TInput, ctx: ToolContext): Promise<TOutput> | TOutput
 }
 
+/**
+ * Where a child a tool starts runs. `thread` (the default) is a thread of the agent's run, in the
+ * same log. `run` is a run of its own, launched under an id derived from this run and the tool
+ * call, so a call delivered again finds the run it already started. The child's output is the
+ * tool's result either way.
+ */
+export type ChildExecution = 'thread' | 'run'
+
 export interface ThreadTool {
   readonly kind: 'thread'
   readonly name: string
@@ -124,6 +159,7 @@ export interface ThreadTool {
   readonly childName: string
   readonly childVersion: string
   readonly child: { kind: string; name: string; version?: string }
+  readonly execution?: ChildExecution
   mapInput?(input: JsonValue): JsonValue
 }
 
@@ -132,8 +168,12 @@ export interface EffectsTool {
   readonly name: string
   readonly description: string
   readonly input?: SchemaInput
-  effects(input: JsonValue): RuntimeEffect[]
-  waitOn?: { type: string | readonly string[]; match?: JsonValue }
+  effects(input: JsonValue, ctx: EffectsToolContext): RuntimeEffect[]
+  /**
+   * The event that answers the call. Without one, the tool has a result only when one of its
+   * effects fails, so give one unless the effects themselves end the agent's wait.
+   */
+  waitOn?: EffectsToolWait | ((ctx: EffectsToolContext) => EffectsToolWait)
 }
 
 export type ToolLike = FunctionTool | ThreadTool | EffectsTool
@@ -144,10 +184,37 @@ export type AgentToolEntry =
       kind: string
       name: string
       version?: string
-      instructions?: string
+      instructions?: AgentInstructions
       description?: string
       input?: SchemaInput
     }
+
+/** What dynamic instructions see. They are evaluated before every model turn. */
+export interface AgentInstructionsContext<TInput = JsonValue> extends AgentRunContext {
+  readonly turn: number
+  readonly input: TInput
+}
+
+/**
+ * The system prompt: a fixed string, or one built from the run's input and context before every
+ * turn. Built instructions must give the same text for the same input, run and turn, because a
+ * turn delivered again is built again.
+ */
+export type AgentInstructions<TInput = JsonValue> = string | AgentInstructionsBuilder<TInput>
+
+/**
+ * Declared as a method so an agent typed for its own input is still an `AgentDefinition`, as
+ * `resolveTools` and `runTurn` are.
+ */
+type AgentInstructionsBuilder<TInput> = {
+  build(ctx: AgentInstructionsContext<TInput>): Promise<string> | string
+}['build']
+
+/** Sampling settings passed to the model adapter. An adapter ignores what its provider lacks. */
+export interface AgentModelSettings {
+  readonly temperature?: number
+  readonly maxTokens?: number
+}
 
 export interface AgentTurnContext<TInput = JsonValue> {
   readonly threadId: string
@@ -172,7 +239,7 @@ export interface AgentTurnResult<TOutput extends JsonValue = JsonValue> {
   toolCalls?: ToolCall[]
   done?: boolean
   output?: TOutput
-  usage?: { input: number; output: number }
+  usage?: TokenUsage
 }
 
 export interface AgentDefinition<
@@ -185,7 +252,8 @@ export interface AgentDefinition<
   readonly version: string
   readonly description?: string
   readonly model?: string
-  readonly instructions: string
+  readonly instructions: AgentInstructions<TInput>
+  readonly settings?: AgentModelSettings
   readonly input?: StandardSchemaV1<any, TInput> | Schema.ConstraintDecoder<TInput>
   readonly output?: StandardSchemaV1<any, TOutput> | Schema.ConstraintDecoder<TOutput> | SchemaInput
   readonly tools?: ToolLike[]
@@ -267,10 +335,10 @@ export function normalizeTools(tools: ReadonlyArray<AgentToolEntry> = []): ToolL
     return asThreadTool({
       child: { kind: entry.kind, name: entry.name },
       description:
-        'instructions' in entry && entry.instructions
-          ? entry.instructions
-          : 'description' in entry && entry.description
-            ? entry.description
+        'description' in entry && entry.description
+          ? entry.description
+          : 'instructions' in entry && Predicate.isString(entry.instructions)
+            ? entry.instructions
             : entry.name,
       input: 'input' in entry ? entry.input : undefined,
     })
@@ -308,9 +376,10 @@ export function asThreadTool(def: {
   description?: string
   input?: SchemaInput
   child: { kind: string; name: string; version?: string }
+  execution?: ChildExecution
   mapInput?: (input: JsonValue) => JsonValue
 }): ThreadTool {
-  return {
+  const tool: ThreadTool = {
     kind: 'thread',
     name: def.name ?? def.child.name,
     description: def.description ?? def.child.name,
@@ -321,6 +390,23 @@ export function asThreadTool(def: {
     child: def.child,
     mapInput: def.mapInput,
   }
+
+  return def.execution === undefined ? tool : { ...tool, execution: def.execution }
+}
+
+/**
+ * A tool that launches any definition as a run of its own and answers with its output. The run's
+ * id is derived from the agent's run and the tool call, and the child run records the agent's
+ * run as `launchedBy`.
+ */
+export function asRunTool(def: {
+  name?: string
+  description?: string
+  input?: SchemaInput
+  child: { kind: string; name: string; version?: string }
+  mapInput?: (input: JsonValue) => JsonValue
+}): ThreadTool {
+  return asThreadTool({ ...def, execution: 'run' })
 }
 
 export function asAgentTool(def: {
@@ -331,16 +417,24 @@ export function asAgentTool(def: {
     kind: 'agent'
     name: string
     version?: string
-    instructions?: string
+    description?: string
+    instructions?: AgentInstructions<any>
     input?: SchemaInput
   }
+  execution?: ChildExecution
   mapInput?: (input: JsonValue) => JsonValue
 }): ThreadTool {
+  const instructions = def.agent.instructions
+
   return asThreadTool({
     name: def.name,
-    description: def.description ?? def.agent.instructions,
+    description:
+      def.description ??
+      def.agent.description ??
+      (Predicate.isString(instructions) ? instructions : undefined),
     input: def.input ?? def.agent.input,
     child: { kind: 'agent', name: def.agent.name, version: def.agent.version },
+    execution: def.execution,
     mapInput: def.mapInput,
   })
 }
@@ -379,6 +473,7 @@ export function asWorkflowTool(def: {
     description?: string
     input?: SchemaInput
   }
+  execution?: ChildExecution
   mapInput?: (input: JsonValue) => JsonValue
 }): ThreadTool {
   return asThreadTool({
@@ -386,6 +481,7 @@ export function asWorkflowTool(def: {
     description: def.description ?? def.workflow.description,
     input: def.input ?? def.workflow.input,
     child: { kind: 'workflow', name: def.workflow.name, version: def.workflow.version },
+    execution: def.execution,
     mapInput: def.mapInput,
   })
 }
@@ -394,8 +490,8 @@ export function asEffectsTool(def: {
   name: string
   description: string
   input?: SchemaInput
-  effects: (input: JsonValue) => RuntimeEffect[]
-  waitOn?: { type: string | readonly string[]; match?: JsonValue }
+  effects: (input: JsonValue, ctx: EffectsToolContext) => RuntimeEffect[]
+  waitOn?: EffectsToolWait | ((ctx: EffectsToolContext) => EffectsToolWait)
 }): EffectsTool {
   return {
     kind: 'effects',
