@@ -9,7 +9,7 @@ const definition = (kind: string, name: string) => ({ kind, name, version: 'v1' 
 const plugins: readonly DebuggerPlugin[] = [
   {
     name: 'agent',
-    workspace: { kinds: ['agent', 'agent-session'], component: () => null },
+    workspace: { kinds: ['agent', 'inbox'], component: () => null },
     projections: [{ name: 'tokenUsage', component: () => null }],
   },
   {
@@ -24,10 +24,7 @@ const plugins: readonly DebuggerPlugin[] = [
 
 describe('workspaceFor', () => {
   test('matches a definition kind and ignores kinds no plugin claims', () => {
-    expect(workspaceFor(plugins, definition('agent-session', 'support'))?.kinds).toEqual([
-      'agent',
-      'agent-session',
-    ])
+    expect(workspaceFor(plugins, definition('inbox', 'support'))?.kinds).toEqual(['agent', 'inbox'])
 
     expect(workspaceFor(plugins, definition('approval', 'review'))).toBeUndefined()
   })

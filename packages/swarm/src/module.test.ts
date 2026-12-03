@@ -206,11 +206,14 @@ describe('swarm module', () => {
       expect(view.members.fixer).toMatchObject({
         activations: 1,
         lastOutcome: 'completed',
-        runId: activationRunId('swarm_acme', 'fixer', 1),
+        runId: activationRunId({ swarmRunId: 'swarm_acme', member: 'fixer', activation: 1 }),
       })
 
       // The member's own run records what it did on the board.
-      const fixerEvents = await looms.getEvents(activationRunId('swarm_acme', 'fixer', 1))
+      const fixerEvents = await looms.getEvents(
+        activationRunId({ swarmRunId: 'swarm_acme', member: 'fixer', activation: 1 }),
+      )
+
       const types = fixerEvents.map((event) => event.type)
 
       expect(types).toContain('swarm.task.claimed')
@@ -226,9 +229,13 @@ describe('swarm module', () => {
       await looms.signal('swarm_acme', [stop()])
 
       await until(
-        () => looms.getRun('swarm_acme').then((state) => state.status === 'completed'),
-        'the swarm completed',
+        () =>
+          looms.project('swarm_acme', swarmStatus).then((current) => current.status === 'stopped'),
+        'the swarm stopped',
       )
+
+      // A stopped swarm keeps its run open, so the same run id can start again.
+      expect((await looms.getRun('swarm_acme')).status).toBe('running')
     } finally {
       await looms.stop()
     }
@@ -319,7 +326,10 @@ describe('swarm module', () => {
         { role: 'tool', files: ['files/login'] },
       ])
 
-      const run = await looms.getEvents(activationRunId('swarm_desk', 'viewer', 1))
+      const run = await looms.getEvents(
+        activationRunId({ swarmRunId: 'swarm_desk', member: 'viewer', activation: 1 }),
+      )
+
       const start = readActivation(run[0]?.payload.input)
 
       expect(start?.attachments).toEqual([shot])
@@ -357,7 +367,10 @@ describe('swarm module', () => {
         'the poll woke the member',
       )
 
-      const run = await looms.getRun(activationRunId('swarm_polling', 'poller', 1))
+      const run = await looms.getRun(
+        activationRunId({ swarmRunId: 'swarm_polling', member: 'poller', activation: 1 }),
+      )
+
       const input = readActivation(run.threads[run.rootThreadId ?? '']?.input)
 
       expect(input?.swarm).toMatchObject({ board: 'swarm_polling', member: 'poller' })
@@ -441,9 +454,11 @@ describe('swarm module', () => {
         'the keeper finished',
       )
 
-      const types = (await looms.getEvents(activationRunId('swarm_tending', 'keeper', 1))).map(
-        (event) => event.type,
-      )
+      const types = (
+        await looms.getEvents(
+          activationRunId({ swarmRunId: 'swarm_tending', member: 'keeper', activation: 1 }),
+        )
+      ).map((event) => event.type)
 
       expect(types).toContain('swarm.task.renewed')
       expect(types).toContain('swarm.task.canceled')
@@ -505,10 +520,126 @@ describe('swarm module', () => {
         'the rest ended',
       )
 
-      const run = await looms.getRun(activationRunId('swarm_resting', 'calm', 2))
+      const run = await looms.getRun(
+        activationRunId({ swarmRunId: 'swarm_resting', member: 'calm', activation: 2 }),
+      )
+
       const input = readActivation(run.threads[run.rootThreadId ?? '']?.input)
 
       expect(input?.events.map((event) => event.message?.text)).toEqual(['second', 'third'])
+    } finally {
+      await looms.stop()
+    }
+  })
+
+  test('a member whose run failed is woken again for the same activity, then no more', async () => {
+    const board = createMemoryBoard()
+
+    // Runs out of turns the first time it is woken, and finishes once told that it did.
+    const slow = defineAgent({
+      name: 'slow',
+      instructions: 'slow',
+      maxTurns: 2,
+      resolveTools: memberTools,
+    })
+
+    // Never finishes.
+    const stuck = defineAgent({
+      name: 'stuck',
+      instructions: 'stuck',
+      maxTurns: 2,
+      resolveTools: memberTools,
+    })
+
+    const retrying = defineSwarm({
+      name: 'retrying',
+      pollIntervalMs: null,
+      members: [
+        { name: 'slow', agent: slow, channels: ['inbox'] },
+        { name: 'stuck', agent: stuck, channels: ['inbox'], retries: 1 },
+      ],
+    })
+
+    expect(() =>
+      defineSwarm({ name: 'bad', members: [{ name: 'slow', agent: slow, retries: -1 }] }),
+    ).toThrow('retries')
+
+    const looms = createLooms({
+      maxWakeIterations: 2_000,
+      modules: [
+        agent({
+          definitions: [slow, stuck],
+          llmPolicy: {
+            toolCallsFor: (ctx) => {
+              const prompt = ctx.messages.find((message) => message.role === 'user')?.content ?? ''
+
+              const turn = ctx.messages.filter((message) => message.role === 'tool').length
+
+              return ctx.instructions === 'slow' && prompt.includes('ended before it finished')
+                ? undefined
+                : [{ id: `read_${turn}`, name: 'board_read', arguments: { channel: 'inbox' } }]
+            },
+          },
+        }),
+        swarm({ definitions: [retrying], board }),
+      ],
+    })
+
+    const status = () => looms.project('swarm_retrying', swarmStatus)
+
+    const activation = async (member: string, count: number) => {
+      const run = await looms.getRun(
+        activationRunId({ swarmRunId: 'swarm_retrying', member, activation: count }),
+      )
+
+      return readActivation(run.threads[run.rootThreadId ?? '']?.input)
+    }
+
+    try {
+      await ensureSwarm(looms, retrying, 'swarm_retrying')
+      await board.post({ by: 'dana', channel: 'inbox', text: 'count the stock' })
+      await looms.signal('swarm_retrying', [nudge()])
+
+      await until(
+        () =>
+          status().then(
+            (view) =>
+              view.members.slow?.activations === 2 &&
+              view.members.slow.lastOutcome === 'completed' &&
+              view.members.stuck?.activations === 2 &&
+              view.members.stuck.lastOutcome === 'failed',
+          ),
+        'both members were woken a second time and settled',
+      )
+
+      const first = await activation('slow', 1)
+      const second = await activation('slow', 2)
+
+      expect(first?.prompt).not.toContain('ended before it finished')
+      expect(second?.prompt).toContain('ended before it finished')
+      expect(second?.prompt).toContain('Max turns exceeded')
+      expect(second?.events.map((event) => event.message?.text)).toEqual(['count the stock'])
+
+      // Nothing new reaches the board, so the member out of retries is left alone.
+      await looms.signal('swarm_retrying', [nudge()])
+      await Bun.sleep(150)
+
+      const view = await status()
+
+      expect(view.members.slow?.activations).toBe(2)
+      expect(view.members.stuck?.activations).toBe(2)
+      expect(view.members.stuck?.lastError).toContain('Max turns exceeded')
+
+      // Something new wakes it as before, with its retries to spend again.
+      await board.post({ by: 'dana', channel: 'inbox', text: 'count it again' })
+      await looms.signal('swarm_retrying', [nudge()])
+
+      await until(
+        () => status().then((latest) => latest.members.stuck?.activations === 4),
+        'the member was woken for the new post and once more',
+      )
+
+      expect((await activation('stuck', 3))?.prompt).not.toContain('ended before it finished')
     } finally {
       await looms.stop()
     }
@@ -544,7 +675,7 @@ describe('swarm module', () => {
       await board.post({ by: 'dana', channel: 'inbox', text: 'anyone there?' })
       await looms.start(solo, null, { runId: 'swarm_solo' })
 
-      const memberRun = activationRunId('swarm_solo', 'lone', 1)
+      const memberRun = activationRunId({ swarmRunId: 'swarm_solo', member: 'lone', activation: 1 })
 
       await until(
         () => looms.getRun(memberRun).then((state) => state.status === 'completed'),

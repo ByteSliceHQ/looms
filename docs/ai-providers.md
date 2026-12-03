@@ -47,7 +47,7 @@ await looms.signal(runId, [
 ])
 ```
 
-`steer`, agent session messages and thread input shaped `{ text, attachments }` take the same list. Tell the adapter how to read a reference when it builds a model call:
+`steer`, inbox messages and thread input shaped `{ text, attachments }` take the same list. Tell the adapter how to read a reference when it builds a model call:
 
 ```ts
 const llm = vercelLlm({
@@ -99,7 +99,11 @@ Set `output` to a schema and the model gets a `submit_output` tool that takes th
 
 ### Context compaction
 
-When the model call fails because the prompt exceeded the context window, Looms runs `compact` (or `defaultAgentCompactor`), records `agent.context.compacted` with the shorter conversation, and retries the turn once. The default keeps the first message and the most recent ones, and never keeps a tool result without the assistant message that requested it.
+Looms compacts a conversation in two cases: before a turn, once the previous model call's input reached `compactAt: { inputTokens }`, and when a model call fails because the prompt exceeded the context window, after which it makes the call again once. Either way it runs `compact` (or `defaultAgentCompactor`) and records `agent.context.compacted` with the shorter conversation, which later turns build on.
+
+The default keeps the first message (the task), the message the agent is answering and the six most recent messages as they are, and never keeps a tool result without the assistant message that asked for it. The rest it replaces with a summary that the agent's own model writes, asked with no tools and given a transcript where each message is cut to 2,000 characters. If that call fails, a note saying how many messages were left out takes the summary's place. A custom compactor gets the same `summarize(messages)` in its context.
+
+Set `compactAt` well under the model's context window, so there is room for the summarizing call. The overflow path relies on the adapter's error: Looms recognizes the provider's wording (`prompt is too long`, `context_length_exceeded`, `maximum context length` and the like), so an adapter should keep the provider's error message in the error it throws.
 
 ### Tools resolved per turn
 
@@ -121,7 +125,7 @@ const records = mcpTools({
 const clerk = defineAgent({ name: 'clerk', instructions, resolveTools: (ctx) => records(ctx) })
 ```
 
-`bind` supplies arguments on every call and removes them from each tool's schema, so the model neither sees nor sets them. `only` keeps a subset of the server's tools and `prefix` renames them. The tool list is reused for `cacheMs` (one minute by default). A result with `isError` fails the tool call with the server's text, and `structuredContent` is returned in preference to text.
+`bind` supplies arguments the host owns, such as the tenant. Each bound field goes only to the tools whose input schema declares it, and is removed from those tools' schemas, so the model neither sees nor sets it. A tool that does not declare a bound field never receives it, so a server that refuses unknown arguments works too. A field bound to `undefined` has no value for this run: it stays hidden and is not sent, and a tool that _requires_ it is left out of the run's tools, because neither the host nor the model could make a valid call to it. `only` keeps a subset of the server's tools and `prefix` renames them. The tool list is reused for `cacheMs` (one minute by default). A result with `isError` fails the tool call with the server's text, and `structuredContent` is returned in preference to text.
 
 ### Gates and usage
 
@@ -186,7 +190,28 @@ vercelEvaluator({
 })
 ```
 
+## Scripted models in tests
+
+Without an `llm`, the agent module answers with a scripted model: it echoes the last user message, or makes the tool calls `llmPolicy.toolCallsFor` returns. The callback sees the agent's turn and what a real `llm.complete` receives about the call, so a script can tell which agent, run and model it serves without parsing the instructions:
+
+```ts
+agent({
+  definitions: [triage, fixer],
+  llmPolicy: {
+    toolCallsFor: (ctx) => {
+      // ctx.agent → { name: 'triage', version: '1' }, ctx.model → the agent's model id
+      // ctx.run → { runId, threadId, attributes, secrets }, ctx.turn, ctx.input, ctx.messages
+      return ctx.agent.name === 'triage' && ctx.turn === 1
+        ? [{ id: 'call_1', name: 'board_post', arguments: { channel: 'eng', text: 'fix it' } }]
+        : undefined
+    },
+  },
+})
+```
+
 ## Custom adapter
+
+Implement `complete` for one model call. Besides the messages and tools, it receives `agent` (the agent's name and version), `model` (the agent's model id, when it set one), `turn`, `input`, and `run` (the run id, thread id, attributes and secrets of the call).
 
 Implement `complete` for one model call: map Looms messages and tool specs into your SDK, return an assistant message plus optional `{ id, name, arguments }` tool calls. Do not execute tools in the adapter — Looms does that so results are on the log.
 

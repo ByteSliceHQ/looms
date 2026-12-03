@@ -1,5 +1,133 @@
 # @swirls/looms
 
+## 0.33.0
+
+### Minor Changes
+
+- 038a827: Agents that a host can run as durable, streamed conversations, with tools that start runs of their own.
+
+  - **Replies.** `userMessage` takes an `id`. A message sent again under the same id is appended once. Every exchange now ends with a durable `agent.reply` event (`status` `answered`, `stopped` or `failed`, `text`, `answered`: the message ids it covers, `replyTo`: the latest of them, and the structured `output` when there is one), so a caller can wait for the answer to its own message. The new `agentReplies` projection keeps the root agent's latest reply and each reply by the message it answered. A run started on `{ text, messageId }` awaits the reply to that message too.
+  - **Instructions and settings.** `instructions` can be a function of the run's input, attributes and turn, built before every turn. New `settings` (`temperature`, `maxTokens`) and `provider` reach the adapter as `LlmCompleteArgs.settings` and `LlmCompleteArgs.provider`.
+  - **Text output.** `outputText: true` completes an agent with its reply's text as the output instead of `{ text }`.
+  - **Model retries.** A model call that fails for a transient reason is made again within the turn, as `agent({ llmRetry })` allows (`DEFAULT_LLM_RETRY`: three calls, backing off from one second). Each retry emits an ephemeral `agent.turn.retrying`. Adapters throw the new `LlmCallError` with `retryable: false` for a request the provider always refuses, or `retryAfterMs`.
+  - **Conversations outlive a failed reply.** A conversational agent whose model cannot be reached, or that reaches `maxTurns` on one message, ends the exchange with a `failed` reply and waits for the next message instead of failing its thread. A one-task agent still fails, now with `Model call failed: …` for a model error.
+  - **Tool context.** A function tool's context has `toolCallId`, `effectId` and `ids`, and `progress({ message, data })` emits an ephemeral `agent.tool.progress`. An effects tool's `effects(input, ctx)` and `waitOn(ctx)` see the call.
+  - **Run tools.** `asRunTool`, and `execution: 'run'` on `asThreadTool`, `asAgentTool` and `asWorkflowTool`, launch the child as a run of its own under an id derived from the agent's run and the tool call (`childRunIdFor`), answered by `runtime.child.settled`. The depth limit carries across runs in the `agentDepth` run attribute (a host that declares its attributes declares this one). A turn that is stopped cancels those runs.
+  - **Usage.** `TokenUsage`, `agent.message.usage` and `agent.turn.usage` carry optional `cacheRead`, `cacheWrite`, `reasoning` and `model`. The `tokenUsage` projection sums the token parts (`TokenTotalsSchema`).
+  - **Rendering.** `agentConversationFold` (and `foldAgentConversation` for a list of events) folds one agent thread into what a page shows: messages, streamed text, tool calls with progress, result and child run, replies, usage. `useAgentConversation` is at the new `@swirls/looms/agent/react`.
+  - **Workflows.** `ctx.spawn(child, input, { execution: 'run' })` runs one child as a run of its own, whatever the workflow's `childExecution`.
+  - **Durable Object host.** `durableObjectScheduleHost` also answers a run's `status` and a registered `projection`, for a Worker that reads runs it does not hold.
+  - **A refused launch fails its effect.** A `launch` the child run refuses (an unknown definition, an undeclared attribute) is now a `runtime.effect.failed` for the thread that asked instead of an error that ended its wake. An agent answers the tool call that launched it with the reason.
+  - **Compaction.** `compactAt: { inputTokens }` compacts before a turn once the previous call's input reached it, instead of waiting for the model to refuse an overflow. `defaultAgentCompactor` now keeps the request being answered as well as the task and the six most recent messages, and replaces the rest with a summary the agent's own model writes (a note when it cannot), through the new `summarize` on `AgentCompactionContext`. A compaction that would keep as much as there was is not recorded.
+  - **Conversations that close.** `idleTimeoutMs` on a conversational agent completes the run (output `{ closed: 'idle' }`) when that long passes after a reply with no new message; each reply carries `closesAt`. An input's `history` (messages) is where the agent starts, before the input's own message, so a host can carry a closed conversation into a new run; the `conversation` projection includes it.
+  - **Launch attributes.** `launch({ attributes })` lays attributes over those the child run inherits.
+
+  **Breaking:**
+
+  - The `conversation` projection follows the run's root agent only and starts with its first message, from the thread's input.
+  - `ToolContext` has the new required `toolCallId`, `effectId`, `ids` and `progress`, so code that builds one by hand must supply them.
+  - `EffectsTool.effects` receives a second argument.
+  - The `tokenUsage` projection's shape is `TokenTotalsSchema`.
+  - `defaultAgentCompactor` returns a promise, and `AgentCompactionContext` has the required `summarize`.
+
+## 0.32.0
+
+### Minor Changes
+
+- 7096e14: A run store stops following a run when the host refuses its log with 401, because a request that carries no session is refused again however often it is sent. Its connection status is now `unauthorized`, and a new `onUnauthorized` option tells the host, which is where a page asks the person to sign in. The store follows the run again when something subscribes to it after the sign-in.
+- cf4e5d1: A swarm member whose run failed is woken again for the same board activity.
+
+  - Before, a member run that failed, such as one that reached its agent's `maxTurns`, used up the board activity it was woken for. The member stayed idle until something new reached the board for it, however much it had left to do.
+  - Now those events go back to the front of the member's inbox and wake it again, after its `restMs` when it has one. The new run's prompt says its last run ended early and why, and that what it already wrote and did still stands.
+  - New `retries` on a swarm member: how many times in a row this happens for the same activity. It defaults to `DEFAULT_ACTIVATION_RETRIES` (2), and `0` never wakes the member again. After that many, the activity is dropped and counted, and the member waits for something new.
+  - A cancelled member run is not delivered again, and neither is one that fails after its swarm was stopped.
+
+  **Breaking:** `SwarmMemberState` has the new required `delivered` and `failures` fields. A member that used to stay idle after a failed run now runs up to `retries` more times.
+
+## 0.31.1
+
+### Patch Changes
+
+- ec434ee: The debugger draws no platform scrollbars. Its panes no longer scroll themselves (react-resizable-panels set `overflow: auto`), the signal form's preview scrolls in a ScrollArea, ScrollArea's thumb takes the theme's border color as shadcn/ui's does, and a list that still scrolls natively (a command or menu list) draws a thin bar in that color.
+
+## 0.31.0
+
+### Minor Changes
+
+- c42368a: A member activation that cannot start no longer ends its swarm's run.
+
+  - New `handlesEffectFailures` on `defineThread` and `m.thread`. Without it, a `runtime.effect.failed` that the thread answers with no new effect fails the thread. With it, the thread's reducer decides what each failed effect means, and the thread keeps running as the reducer left it.
+  - The swarm thread declares it. When an activation fails after its retries, such as for a member whose agent is not registered, the swarm drops that batch, keeps running, and wakes the member again for what reaches the board next. Before, the run failed and every later `nudge` and `ensureSwarm` for that run id threw.
+  - `swarmStatus` shows the failure: a member's `status` can be `failed`, and each member has `lastError`, why its latest activation could not start or its latest run failed. The debugger's Members pane shows it.
+  - A nudge, a finished member run or a `resume()` that arrives while a scheduled pull may already be reading the board now reads the board again once that pull lands. Before, the request was lost until the next poll, or for good when polling was off.
+
+  **Breaking:** `SwarmMemberStatus` has the new required `lastError` field and the new `failed` status.
+
+### Patch Changes
+
+- d790151: Swarm debugger: replaying a long board no longer stalls the page. `applyEvents` copies each collection at most once per page instead of once per event, so folding 20,000 board events in pages of 1,000 takes about 13 ms instead of about 4.7 s. It returns the same state when a page adds nothing. `boardThreads` is linear too, and the Threads pane shows the newest 200 threads of each channel, with a button to show older ones.
+
+## 0.30.0
+
+### Minor Changes
+
+- 6df1f8c: The swarm debugger can show a swarm's whole board, read live from the board itself.
+
+  - New `createSwarmDebugger(options)` at `@swirls/looms/swarm/debugger`. Pass `board: (boardId) => reader` to read each swarm's board directly, and `pollMs` (default 2000) for how long to wait once the board has nothing new. A reader is anything with the board's `events` method (`BoardReader`, which `remoteBoard` satisfies as is). `swarmDebugger` is `createSwarmDebugger()` and behaves as before.
+  - With a reader, the Threads, Tasks and Timeline panes show every event on the board, including posts from before the run, and follow it while the page is visible. A `cursor_unknown` refusal reads the board again from the start. While the reader fails, the panes fall back to the board as the run pulled it and the header shows the error. Members still comes from the run's events.
+  - The header says which board is showing: "whole board · live" or "as this run pulled it".
+  - Also exported: `useLiveBoard` and `followBoard` for reading a board outside the plugin, and `applyEvents`, the reducer the `swarmBoard` fold and the live reader share.
+
+## 0.29.0
+
+### Minor Changes
+
+- 80dbcbd: New `swarmDebugger` plugin at `@swirls/looms/swarm/debugger`, and the hosted debugger app includes it.
+
+  - A swarm run opens on a workspace with four panes: **Members** (status, activations, last outcome, and a link to each member's latest run), **Threads** (messages by channel, each root followed by its replies, with labels and mentions), **Tasks** (grouped waiting, ready, claimed, blocked, completed, failed, canceled, with holder, lease, assignee, needs and note) and **Timeline** (the board's events in order, followed live).
+  - The board is read only from the run's own `swarm.board.pulled` events through the new `swarmBoard` live fold, so it needs nothing beyond the standard run API. It skips pages the swarm ignored and starts over when the board log was reset or the swarm moved to another board.
+  - Every `swarm.` event has a summary in the event stream.
+  - `DebuggerShell` fills in the kind and name of a run opened by id alone, such as a member run followed from another view, so the workspace shows that run's own view instead of the run type picker.
+  - `agentDebugger` opens every agent run as a transcript, including agents whose input is not one message, such as swarm members. With no run selected, such an agent starts from its input form.
+  - `StatusBadge` and `StatusDot` colour module statuses such as `active`, `claimed`, `blocked`, `paused`, `stopping` and `halted` instead of showing them grey.
+
+- 7bbf33e: Swarms can be paused, resumed and started again under the same run id, and survive a board whose log was reset. `mcpTools` binds arguments only to the tools that declare them, scripted models see which agent, run and model they serve, and a Durable Object can read a projection of its run directly.
+
+  **Swarms**
+
+  - New signals `pause()`, `resume()` and `restart({ board?, after? })`. A paused swarm keeps its cursor and inboxes and wakes nobody until resumed. A restart starts a new generation in the same run: clean member state, a new cursor (kept, given, or `null` for the start of the log), and activation run ids that include the generation, so they never collide with an earlier generation's. The first generation's run ids are unchanged.
+  - `ensureSwarm` restarts a stopped or halted swarm and answers `'restarted'`, leaves a paused swarm paused and answers `'paused'`, and takes `{ restart: { after } | false }`. Concurrent ensures start one generation.
+  - A board refuses a cursor its current log did not issue with the new `cursor_unknown` code, and the swarm reads the new log from its start instead of waiting forever.
+  - `swarmStatus` gains `generation`, `error` and `resets`, and its `status` is now `running | paused | stopping | stopped | halted | failed | cancelled`.
+
+  **Breaking for hosts**
+
+  - `stop()` no longer completes the swarm's run: the run stays open, `swarmStatus.status` becomes `stopped`, and `restart()` or `ensureSwarm` starts it again. Cancel the run to end a swarm for good. `swarmStatus.status` is never `completed`.
+  - A swarm whose board refuses it, or whose definition is unknown, halts (`swarm.halted`, `swarmStatus.status: 'halted'`) instead of failing its run.
+  - `SwarmHost` (what `ensureSwarm` takes) now needs `signal` and `project`, which `createLooms` already has.
+  - `activationRunId` takes `{ swarmRunId, member, activation, generation? }` and then `ids`.
+  - `LlmCompleteArgs` has new required fields `agent`, `turn` and `input`; an adapter called by hand must pass them.
+
+  **Breaking for board implementers**
+
+  - `events({ after })` must reject with `BoardError` code `cursor_unknown` when its current log did not issue `after` (past the end, another board's, or from before a reset), never answer it with an empty page. Put a log id or epoch in cursors if the log can start again. `createMemoryBoard` cursors now carry a log id (option `logId`).
+  - `boardConformance` checks this, and may call the factory a second time per check: boards from separate calls must be separate logs.
+
+  **Agents**
+
+  - `mcpTools` `bind` sends a bound field only to tools whose input schema declares it, and still hides it from those tools. A field bound to `undefined` stays hidden and unsent, and tools that require it are left out of the run's tools.
+  - `llmPolicy.toolCallsFor` receives a `StubLlmContext`: the real thread id, turn and input, plus `run`, `agent` and `model`. A real `llm.complete` receives the same `agent`, `turn` and `input`.
+
+  **Hosts**
+
+  - `LoomsDurableObject.project(definition)` folds a registered projection over the object's run; `projection(name)` does it by name over RPC, and `readProjection(stub, definition)` types the answer. Actor cells and `createLocalActorHost` gain `project` too. An unregistered name rejects with `UnknownProjectionError`.
+
+## 0.28.1
+
+### Patch Changes
+
+- e0b650d: Fold a log replay in bounded pages so a cold start's memory does not grow with the length of the run log.
+
 ## 0.28.0
 
 ### Minor Changes

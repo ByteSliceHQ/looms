@@ -5,7 +5,10 @@ import { closeOpenToolCalls, insertToolResult } from './transcript'
 import {
   attachmentsField,
   ConversationSchema,
-  TokenUsageSchema,
+  addTokenTotals,
+  AgentRepliesSchema,
+  inputToLines,
+  TokenTotalsSchema,
   TurnActivitySchema,
   type Message,
   type ToolCall,
@@ -16,7 +19,30 @@ export const conversation = agentModule.projection({
   shape: ConversationSchema,
   initialState: { lines: [] },
   reduce(state, event) {
+    if (event.type === 'runtime.run.started') {
+      const rootThreadId = event.payload.rootThreadId
+
+      return Predicate.isString(rootThreadId) ? { ...state, rootThreadId } : state
+    }
+
+    // An event with no thread is delivered to the root. Any other thread is not the conversation.
+    if (
+      state.rootThreadId !== undefined &&
+      event.threadId !== null &&
+      event.threadId !== state.rootThreadId
+    ) {
+      return state
+    }
+
     switch (event.type) {
+      case 'runtime.thread.started': {
+        if (event.payload.kind !== 'agent' || event.payload.threadId !== state.rootThreadId) {
+          return state
+        }
+
+        return { ...state, lines: [...inputToLines(event.payload.input ?? null), ...state.lines] }
+      }
+
       case 'agent.message.received':
       case 'agent.message':
 
@@ -65,7 +91,11 @@ export const conversation = agentModule.projection({
         }
 
         const interrupted = event.type === 'agent.steered' && event.payload.interrupt === true
-        return { lines: [...(interrupted ? closeOpenToolCalls(state.lines) : state.lines), line] }
+
+        return {
+          ...state,
+          lines: [...(interrupted ? closeOpenToolCalls(state.lines) : state.lines), line],
+        }
       }
 
       case 'agent.tool.result': {
@@ -82,11 +112,11 @@ export const conversation = agentModule.projection({
           toolCalls: undefined,
         }
 
-        return { lines: insertToolResult(state.lines, toolLine) }
+        return { ...state, lines: insertToolResult(state.lines, toolLine) }
       }
 
       case 'agent.turn.stopped':
-        return { lines: closeOpenToolCalls(state.lines) }
+        return { ...state, lines: closeOpenToolCalls(state.lines) }
 
       default:
         return state
@@ -94,7 +124,7 @@ export const conversation = agentModule.projection({
   },
 })
 
-/** Whether the run's root agent or session has a turn in progress that `stopAgentTurn` can end. */
+/** Whether the run's root agent or inbox has a turn in progress that `stopAgentTurn` can end. */
 export const turnActivity = agentModule.projection({
   name: 'turnActivity',
   shape: TurnActivitySchema,
@@ -113,7 +143,7 @@ export const turnActivity = agentModule.projection({
         return { ...state, active: event.payload.kind === 'agent' }
       case 'agent.message.received':
       case 'agent.tool_call.requested':
-      case 'agent.session.turn.started':
+      case 'agent.inbox.turn.started':
         return { ...state, active: true }
       case 'agent.steered':
         return event.payload.interrupt === true ? { ...state, active: true } : state
@@ -124,8 +154,7 @@ export const turnActivity = agentModule.projection({
       case 'runtime.thread.cancelled':
         return { ...state, active: false }
       case 'runtime.wait.satisfied':
-        return Predicate.isObject(event.payload.tag) &&
-          event.payload.tag.kind === 'agent-session-turn'
+        return Predicate.isObject(event.payload.tag) && event.payload.tag.kind === 'inbox-turn'
           ? { ...state, active: false }
           : state
       default:
@@ -134,14 +163,9 @@ export const turnActivity = agentModule.projection({
   },
 })
 
-/**
- * Cumulative token totals for a run. Folds usage attached to `agent.message`.
- * Modern turns also emit `agent.turn.usage` with the same numbers — fold that event in a
- * custom projector when you need turn-level rows; do not add both or totals double.
- */
 export const tokenUsage = agentModule.projection({
   name: 'tokenUsage',
-  shape: TokenUsageSchema,
+  shape: TokenTotalsSchema,
   initialState: { input: 0, output: 0 },
   reduce(state, event) {
     if (event.type !== 'agent.message') {
@@ -154,9 +178,50 @@ export const tokenUsage = agentModule.projection({
       return state
     }
 
-    return {
-      input: state.input + (Predicate.isNumber(usage.input) ? usage.input : 0),
-      output: state.output + (Predicate.isNumber(usage.output) ? usage.output : 0),
+    return addTokenTotals(state, usage)
+  },
+})
+
+/** The root agent's replies: the latest, and each by the message it answered. */
+export const agentReplies = agentModule.projection({
+  name: 'agentReplies',
+  shape: AgentRepliesSchema,
+  initialState: { last: null, byMessage: {} },
+  reduce(state, event) {
+    if (event.type === 'runtime.run.started') {
+      const rootThreadId = event.payload.rootThreadId
+      return Predicate.isString(rootThreadId) ? { ...state, rootThreadId } : state
     }
+
+    if (event.type !== 'agent.reply') {
+      return state
+    }
+
+    if (
+      state.rootThreadId !== undefined &&
+      event.threadId !== null &&
+      event.threadId !== state.rootThreadId
+    ) {
+      return state
+    }
+
+    const reply = event.payload
+
+    const summary = {
+      turn: reply.turn,
+      seq: event.seq,
+      status: reply.status,
+      text: reply.text,
+      output: reply.output,
+      error: reply.error,
+    }
+
+    const byMessage = { ...state.byMessage }
+
+    for (const messageId of reply.answered) {
+      byMessage[messageId] = summary
+    }
+
+    return { ...state, last: summary, byMessage }
   },
 })

@@ -6,8 +6,8 @@ import {
   agent,
   cancelActiveAgentTurn,
   defineAgent,
-  defineAgentSession,
-  sendAgentSessionMessage,
+  defineInbox,
+  sendInboxMessage,
   submitAgentMessage,
 } from '@looms/agent'
 import { isJsonObject, isJsonString, makeMemoryEventStore } from '@looms/core'
@@ -26,12 +26,12 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<voi
   }
 }
 
-describe('agent-session mailbox', () => {
+describe('inbox mailbox', () => {
   test('admits follow-ups in FIFO order and durably deduplicates message ids', async () => {
     const calls: string[] = []
 
     const assistant = defineAgent({
-      name: 'session-assistant',
+      name: 'inbox-assistant',
       instructions: 'answer',
       runTurn: ({ messages }) => {
         const text = messages.findLast((message) => message.role === 'user')?.content ?? ''
@@ -44,9 +44,9 @@ describe('agent-session mailbox', () => {
       },
     })
 
-    const session = defineAgentSession({ name: 'support-session', agent: assistant })
-    const looms = createLooms({ modules: [agent({ definitions: [assistant, session] })] })
-    const started = await looms.start(session)
+    const inbox = defineInbox({ name: 'support-inbox', agent: assistant })
+    const looms = createLooms({ modules: [agent({ definitions: [assistant, inbox] })] })
+    const started = await looms.start(inbox)
 
     await looms.signal(started.runId, [
       submitAgentMessage({ messageId: 'msg-1', text: 'first' }, { threadId: started.threadId }),
@@ -59,12 +59,12 @@ describe('agent-session mailbox', () => {
 
     expect(calls).toEqual(['first', 'second'])
     const state = await looms.getRun(started.runId)
-    const sessionState = state.threads[started.threadId]?.state
-    expect(JSON.stringify(sessionState)).toContain('"processedMessageIds":["msg-1","msg-2"]')
+    const inboxState = state.threads[started.threadId]?.state
+    expect(JSON.stringify(inboxState)).toContain('"processedMessageIds":["msg-1","msg-2"]')
     await looms.stop()
   })
 
-  test('runs the initial message supplied when the session starts', async () => {
+  test('runs the initial message supplied when the inbox starts', async () => {
     const calls: string[] = []
 
     const assistant = defineAgent({
@@ -77,9 +77,9 @@ describe('agent-session mailbox', () => {
       },
     })
 
-    const session = defineAgentSession({ name: 'initial-session', agent: assistant })
-    const looms = createLooms({ modules: [agent({ definitions: [assistant, session] })] })
-    const started = await looms.start(session, { messageId: 'boot', text: 'hello' })
+    const inbox = defineInbox({ name: 'initial-inbox', agent: assistant })
+    const looms = createLooms({ modules: [agent({ definitions: [assistant, inbox] })] })
+    const started = await looms.start(inbox, { messageId: 'boot', text: 'hello' })
 
     await waitFor(() => calls.length === 1)
     await looms.wake(started.runId)
@@ -103,16 +103,16 @@ describe('agent-session mailbox', () => {
       },
     })
 
-    const session = defineAgentSession({ name: 'context-session', agent: assistant })
-    const looms = createLooms({ modules: [agent({ definitions: [assistant, session] })] })
-    const started = await looms.start(session)
+    const inbox = defineInbox({ name: 'context-inbox', agent: assistant })
+    const looms = createLooms({ modules: [agent({ definitions: [assistant, inbox] })] })
+    const started = await looms.start(inbox)
 
-    await sendAgentSessionMessage(looms, started.runId, 'context', 'for the record', {
+    await sendInboxMessage(looms, started.runId, 'context', 'for the record', {
       delivery: 'nextTurn',
     })
 
     expect(calls).toEqual([])
-    await sendAgentSessionMessage(looms, started.runId, 'request', 'now answer')
+    await sendInboxMessage(looms, started.runId, 'request', 'now answer')
     expect(calls).toEqual(['for the record\nnow answer'])
     await looms.stop()
   })
@@ -146,14 +146,14 @@ describe('agent-session mailbox', () => {
       },
     })
 
-    const session = defineAgentSession({ name: 'steer-session', agent: assistant })
-    const looms = createLooms({ modules: [agent({ definitions: [assistant, session] })] })
-    const started = await looms.start(session)
+    const inbox = defineInbox({ name: 'steer-inbox', agent: assistant })
+    const looms = createLooms({ modules: [agent({ definitions: [assistant, inbox] })] })
+    const started = await looms.start(inbox)
 
-    const first = sendAgentSessionMessage(looms, started.runId, 'msg-1', 'first')
+    const first = sendInboxMessage(looms, started.runId, 'msg-1', 'first')
     await waitFor(() => calls.length === 1)
 
-    await sendAgentSessionMessage(looms, started.runId, 'msg-2', 'steer', {
+    await sendInboxMessage(looms, started.runId, 'msg-2', 'steer', {
       delivery: 'steer',
     })
 
@@ -163,7 +163,7 @@ describe('agent-session mailbox', () => {
     const events = await looms.getEvents(started.runId)
 
     const closed = events
-      .filter((event) => event.type === 'agent.session.turn.closed')
+      .filter((event) => event.type === 'agent.inbox.turn.closed')
       .map((event) => JSON.stringify(event.payload))
 
     expect(closed.some((payload) => payload.includes('"messageId":"msg-2"'))).toBe(true)
@@ -189,11 +189,11 @@ describe('agent-session mailbox', () => {
       },
     })
 
-    const session = defineAgentSession({ name: 'late-steer-session', agent: assistant })
-    const looms = createLooms({ modules: [agent({ definitions: [assistant, session] })] })
-    const started = await looms.start(session)
+    const inbox = defineInbox({ name: 'late-steer-inbox', agent: assistant })
+    const looms = createLooms({ modules: [agent({ definitions: [assistant, inbox] })] })
+    const started = await looms.start(inbox)
 
-    const first = sendAgentSessionMessage(looms, started.runId, 'msg-1', 'first')
+    const first = sendInboxMessage(looms, started.runId, 'msg-1', 'first')
     await waitFor(() => calls.length === 1)
 
     const current = await looms.getRun(started.runId)
@@ -247,11 +247,11 @@ describe('agent-session mailbox', () => {
       },
     })
 
-    const session = defineAgentSession({ name: 'cancel-session', agent: assistant })
-    const looms = createLooms({ modules: [agent({ definitions: [assistant, session] })] })
-    const started = await looms.start(session)
+    const inbox = defineInbox({ name: 'cancel-inbox', agent: assistant })
+    const looms = createLooms({ modules: [agent({ definitions: [assistant, inbox] })] })
+    const started = await looms.start(inbox)
 
-    const first = sendAgentSessionMessage(looms, started.runId, 'msg-1', 'first')
+    const first = sendInboxMessage(looms, started.runId, 'msg-1', 'first')
     await waitFor(() => calls.length === 1)
 
     const queued = looms.signal(started.runId, [
@@ -280,15 +280,15 @@ describe('agent-session mailbox', () => {
       },
     })
 
-    const session = defineAgentSession({
-      name: 'parked-session',
+    const inbox = defineInbox({
+      name: 'parked-inbox',
       agent: assistant,
       // Long enough that the post-restart assertion is not racing a second idle park.
       idleTimeoutMs: 200,
     })
 
-    const looms = createLooms({ modules: [agent({ definitions: [assistant, session] })] })
-    const started = await looms.start(session)
+    const looms = createLooms({ modules: [agent({ definitions: [assistant, inbox] })] })
+    const started = await looms.start(inbox)
     await Bun.sleep(250)
     await looms.wake(started.runId)
 
@@ -296,7 +296,7 @@ describe('agent-session mailbox', () => {
     expect(JSON.stringify(state.threads[started.threadId]?.state)).toContain('"parked":true')
     expect(state.status).toBe('running')
 
-    await sendAgentSessionMessage(looms, started.runId, 'restart', 'wake up')
+    await sendInboxMessage(looms, started.runId, 'restart', 'wake up')
 
     await waitFor(() => calls.includes('wake up'))
 
@@ -319,20 +319,20 @@ describe('agent-session mailbox', () => {
       },
     })
 
-    const session = defineAgentSession({ name: 'recovery-session', agent: assistant })
+    const inbox = defineInbox({ name: 'recovery-inbox', agent: assistant })
     const store = await Effect.runPromise(makeMemoryEventStore)
 
     const firstRuntime = createLooms({
-      modules: [agent({ definitions: [assistant, session] })],
+      modules: [agent({ definitions: [assistant, inbox] })],
       store,
     })
 
-    const started = await firstRuntime.start(session)
-    await sendAgentSessionMessage(firstRuntime, started.runId, 'durable-id', 'once')
+    const started = await firstRuntime.start(inbox)
+    await sendInboxMessage(firstRuntime, started.runId, 'durable-id', 'once')
     await firstRuntime.stop()
 
     const recovered = createLooms({
-      modules: [agent({ definitions: [assistant, session] })],
+      modules: [agent({ definitions: [assistant, inbox] })],
       store,
     })
 

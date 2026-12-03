@@ -2,14 +2,19 @@ import { Predicate, Schema } from 'effect'
 
 import type { EventInput, JsonValue } from '@looms/core'
 
-import { AgentSessionMessageSubmittedPayloadSchema } from './events'
+import { InboxMessageSubmittedPayloadSchema } from './events'
 import { agentModule } from './scope'
 import { AttachmentSchema, userLine } from './types'
-import type { AgentMessageDelivery, AgentSessionActiveTurn } from './types'
+import type { AgentMessageDelivery, InboxActiveTurn } from './types'
 
 const UserMessageInputSchema = Schema.Struct({
   content: Schema.String,
   attachments: Schema.optional(Schema.Array(AttachmentSchema)),
+  /**
+   * The caller's id for the message. A message sent again under the same id is appended once,
+   * and the `agent.reply` that answers it lists the id in `answered`.
+   */
+  id: Schema.optional(Schema.String),
 })
 
 const SteerInputSchema = Schema.Struct({
@@ -24,13 +29,20 @@ const CancelAgentTurnInputSchema = Schema.Struct({
 
 /**
  * Build the `agent.message.received` event for a conversational agent.
- * Send it with `looms.signal(runId, [userMessage({ content: 'Also greet Maya' })])`.
+ * Send it with `looms.signal(runId, [userMessage({ id: 'msg_1', content: 'Also greet Maya' })])`,
+ * and wait for the `agent.reply` whose `answered` holds `msg_1`.
  */
 export const userMessage = agentModule.signal({
   description: 'Append a user message to a conversational agent.',
   input: UserMessageInputSchema,
-  build: ({ content, attachments }) =>
-    agentModule.input('message.received', { message: userLine(content, attachments) }),
+  build: ({ content, attachments, id }) =>
+    id === undefined
+      ? agentModule.input('message.received', { message: userLine(content, attachments) })
+      : agentModule.input(
+          'message.received',
+          { message: userLine(content, attachments), messageId: id },
+          { idempotencyKey: `agent-message:${id}` },
+        ),
 })
 
 /**
@@ -55,14 +67,14 @@ export const steer = agentModule.signal({
 
 /**
  * Build the `agent.turn.stopped` event. A conversational agent aborts its in-flight turn and
- * waits for the next message; an agent session cancels its active turn and stays open.
+ * waits for the next message; an inbox cancels its active turn and stays open.
  */
 export const stopAgentTurn = agentModule.signal({
   description: 'Stop the in-flight agent turn without ending the run.',
   build: () => agentModule.input('turn.stopped', {}),
 })
 
-export interface AgentSessionMessageOptions {
+export interface InboxMessageOptions {
   readonly threadId?: string
   readonly delivery?: AgentMessageDelivery
   /** Set by the client helper when a steer is aimed at an active child. */
@@ -70,19 +82,19 @@ export interface AgentSessionMessageOptions {
 }
 
 export const submitAgentMessage = agentModule.signal({
-  description: 'Submit a message to an agent session.',
-  input: AgentSessionMessageSubmittedPayloadSchema,
+  description: 'Submit a message to an inbox.',
+  input: InboxMessageSubmittedPayloadSchema,
   build: (input) =>
-    agentModule.input('session.message.submitted', input, {
-      idempotencyKey: `agent-session-message:${input.messageId}`,
+    agentModule.input('inbox.message.submitted', input, {
+      idempotencyKey: `inbox-message:${input.messageId}`,
     }),
 })
 
 export const cancelAgentTurn = agentModule.signal({
-  description: 'Cancel the active child turn of an agent session.',
+  description: 'Cancel the active child turn of an inbox.',
   input: CancelAgentTurnInputSchema,
   build: ({ childThreadId }) => [
-    agentModule.input('session.cancel.requested', {}),
+    agentModule.input('inbox.cancel.requested', {}),
     {
       type: 'runtime.thread.cancel.requested' as const,
       payload: { threadId: childThreadId },
@@ -90,7 +102,7 @@ export const cancelAgentTurn = agentModule.signal({
   ],
 })
 
-interface AgentSessionSignalClient<Result> {
+interface InboxSignalClient<Result> {
   getRun(runId: string): Promise<{
     rootThreadId: string | null
     threads: { [threadId: string]: { state: JsonValue } }
@@ -99,7 +111,7 @@ interface AgentSessionSignalClient<Result> {
   cancel?(runId: string, threadId?: string): Promise<Result>
 }
 
-function activeTurnFrom(value: JsonValue | undefined): AgentSessionActiveTurn | null {
+function activeTurnFrom(value: JsonValue | undefined): InboxActiveTurn | null {
   if (!Predicate.isObject(value) || !Predicate.isObject(value.activeTurn)) {
     return null
   }
@@ -117,13 +129,13 @@ function activeTurnFrom(value: JsonValue | undefined): AgentSessionActiveTurn | 
     : null
 }
 
-/** Events for one session message. A steer aimed at `activeChildThreadId` interrupts that turn in the same batch. */
-export const agentSessionMessageEvents = agentModule.signal({
-  description: 'Submit a session message, and steer the active child when delivery is steer.',
-  input: AgentSessionMessageSubmittedPayloadSchema,
+/** Events for one inbox message. A steer aimed at `activeChildThreadId` interrupts that turn in the same batch. */
+export const inboxMessageEvents = agentModule.signal({
+  description: 'Submit an inbox message, and steer the active child when delivery is steer.',
+  input: InboxMessageSubmittedPayloadSchema,
   build: (input) => {
-    const submitted = agentModule.input('session.message.submitted', input, {
-      idempotencyKey: `agent-session-message:${input.messageId}`,
+    const submitted = agentModule.input('inbox.message.submitted', input, {
+      idempotencyKey: `inbox-message:${input.messageId}`,
     })
 
     if (input.delivery === 'steer' && input.activeChildThreadId) {
@@ -146,12 +158,12 @@ export const agentSessionMessageEvents = agentModule.signal({
   },
 })
 
-export function sendAgentSessionMessage<Result>(
-  client: AgentSessionSignalClient<Result>,
+export function sendInboxMessage<Result>(
+  client: InboxSignalClient<Result>,
   runId: string,
   messageId: string,
   text: string,
-  options: Omit<AgentSessionMessageOptions, 'activeChildThreadId'> = {},
+  options: Omit<InboxMessageOptions, 'activeChildThreadId'> = {},
 ): Promise<Result> {
   return client.getRun(runId).then((run) => {
     const threadId = options.threadId ?? run.rootThreadId ?? undefined
@@ -161,7 +173,7 @@ export function sendAgentSessionMessage<Result>(
 
     return client.signal(
       runId,
-      agentSessionMessageEvents(
+      inboxMessageEvents(
         {
           messageId,
           text,
@@ -175,10 +187,10 @@ export function sendAgentSessionMessage<Result>(
 }
 
 export function cancelActiveAgentTurn<Result>(
-  client: AgentSessionSignalClient<Result>,
+  client: InboxSignalClient<Result>,
   runId: string,
   options: { readonly threadId?: string } = {},
-): Promise<Result | Awaited<ReturnType<AgentSessionSignalClient<Result>['getRun']>>> {
+): Promise<Result | Awaited<ReturnType<InboxSignalClient<Result>['getRun']>>> {
   return client.getRun(runId).then((run) => {
     const threadId = options.threadId ?? run.rootThreadId ?? undefined
     const active = threadId ? activeTurnFrom(run.threads[threadId]?.state) : null
@@ -192,7 +204,7 @@ export function cancelActiveAgentTurn<Result>(
         client.cancel!(targetRunId, childThreadId)
 
       const requested = client.signal(runId, [
-        agentModule.input('session.cancel.requested', {}, { threadId }),
+        agentModule.input('inbox.cancel.requested', {}, { threadId }),
       ])
 
       const cancelled = cancel(runId, active.childThreadId)

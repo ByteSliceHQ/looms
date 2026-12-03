@@ -126,11 +126,12 @@ try {
   const uiImport =
     /\b(?:from|import)\s*\(?\s*['"](?:react(?:\/[^'"]*)?|[^'"]*\/(?:react|debugger)(?:\/[^'"]*)?)['"]/
 
-  for (const entry of ['agent', 'approval', 'workflow']) {
+  for (const entry of ['agent', 'approval', 'schedule', 'swarm', 'workflow']) {
     const entryRoot = join(packageRoot, 'dist', entry)
 
     for (const file of new Bun.Glob('**/*.js').scanSync(entryRoot)) {
-      if (file.startsWith('debugger/')) {
+      // An entry's `debugger` and `react` subpaths are its UI, imported only by a host that asks for them.
+      if (file.startsWith('debugger/') || file.startsWith('react/')) {
         continue
       }
 
@@ -183,6 +184,7 @@ try {
     '@swirls/looms/actor',
     '@swirls/looms/agent',
     '@swirls/looms/agent/debugger',
+    '@swirls/looms/agent/react',
     '@swirls/looms/ai-vercel',
     '@swirls/looms/approval',
     '@swirls/looms/approval/debugger',

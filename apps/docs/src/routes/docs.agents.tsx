@@ -53,21 +53,46 @@ export LOOMS_MODEL=your-provider-model-id`}</CodeBlock>
       </p>
       <p>
         Set <code>conversational: true</code> for an agent that should accept later user messages.
-        Use <code>userMessage({'{ content }'})</code> with signal. For long conversations, decide
-        how much history to send to the model and when to summarize it.
+        Use <code>userMessage({'{ id, content }'})</code> with signal. A message sent again under
+        the same <code>id</code> is appended once. Every exchange ends with a durable{' '}
+        <code>agent.reply</code> event: its <code>status</code> is <code>answered</code>,{' '}
+        <code>stopped</code>, or <code>failed</code>, and its <code>answered</code> list names the
+        message ids it covers, so a caller can wait for the reply to its own message. A long
+        conversation is summarized by the agent's model once a call's input reaches{' '}
+        <code>compactAt</code>, and when the model reports an overflow.
+      </p>
+      <p>
+        A conversation stays open until it is cancelled, unless the agent sets{' '}
+        <code>idleTimeoutMs</code>: then each reply carries <code>closesAt</code>, and the run
+        completes with <code>{"{ closed: 'idle' }"}</code> if no message arrives by then. A signal
+        to the completed run fails with <code>RunTerminalError</code>. To carry on, start a new run
+        whose input has the earlier conversation in <code>history</code>, for example the old run's{' '}
+        <code>conversation</code> projection: the agent starts on those messages, then the new one.
+      </p>
+      <CodeBlock lang="ts">{`import { userMessage } from '@swirls/looms/agent'
+
+await looms.signal(runId, [userMessage({ id: 'msg-1042', content: 'Where is my order?' })])
+// ... later: the agent.reply whose answered list holds 'msg-1042'`}</CodeBlock>
+      <p>
+        To render a conversation, use <code>useAgentConversation(store, {'{ threadId? }'})</code>{' '}
+        from <code>@swirls/looms/agent/react</code> with a store from <code>useRunStore</code>. It
+        folds ephemeral events too: text as it streams, tool progress, and retries. It returns the
+        person's messages, the agent's turns with their tool calls, the end of each exchange, and
+        token totals. <code>agentConversationFold</code> is the same fold for any store, and{' '}
+        <code>foldAgentConversation(events)</code> folds a list of events on a server.
       </p>
       <p>
         Signal <code>stopAgentTurn()</code> to end the turn in progress without ending the run. The
         agent aborts its in-flight model call or tool, cancels child threads its tool calls started
         along with anything they started, answers open tool calls with a stopped result, and waits
-        for the next message. The same signal sent to an agent session cancels its active turn and
-        keeps the session open. Use <code>looms.cancel</code> to end the run instead.
+        for the next message. The same signal sent to an inbox cancels its active turn and keeps the
+        inbox open. Use <code>looms.cancel</code> to end the run instead.
       </p>
       <p>
         <code>steer({'{ content }'})</code> interrupts by default: it ends the turn the same way,
         then starts a new turn with the steering message. The <code>turnActivity</code> projection
-        reports whether the root agent or session has a turn in progress, so a UI knows when to show
-        a Stop button.
+        reports whether the root agent or inbox has a turn in progress, so a UI knows when to show a
+        Stop button.
       </p>
       <CodeBlock lang="ts">{`import { stopAgentTurn } from '@swirls/looms/agent'
 
@@ -78,15 +103,39 @@ await looms.signal(runId, [stopAgentTurn()])`}</CodeBlock>
         <code>stopAgentTurn({'{ threadId }'})</code> to stop one child agent and leave the rest of
         the run alone.
       </p>
-      <h2 id="agent-sessions">
-        Agent sessions
-        <a className="heading-anchor" href="#agent-sessions" aria-label="Link to this section">
+      <h2 id="instructions-and-model-settings">
+        Instructions and model settings
+        <a
+          className="heading-anchor"
+          href="#instructions-and-model-settings"
+          aria-label="Link to this section"
+        >
           #
         </a>
       </h2>
       <p>
-        Use <code>defineAgentSession</code> when messages need a durable mailbox. A session admits
-        one turn at a time, deduplicates message IDs, and keeps queued messages across restarts.
+        <code>instructions</code> is a string, or a function of the run's input, attributes, and
+        turn that builds the system prompt before every turn. It must give the same text for the
+        same run and turn, because a turn delivered again is built again. <code>settings</code>{' '}
+        passes <code>temperature</code> and <code>maxTokens</code> to the model adapter.
+      </p>
+      <CodeBlock lang="ts">{`const support = defineAgent<'support', { text: string; tier: string }>({
+  name: 'support',
+  instructions: ({ input, attributes }) =>
+    \`Answer a \${input.tier} customer of \${attributes.tenant}.\`,
+  settings: { temperature: 0.2, maxTokens: 1024 },
+})`}</CodeBlock>
+      <h2 id="inboxes">
+        Inboxes
+        <a className="heading-anchor" href="#inboxes" aria-label="Link to this section">
+          #
+        </a>
+      </h2>
+      <p>
+        Use <code>defineInbox</code> when messages need a durable queue in front of an agent. An
+        inbox admits one turn at a time, deduplicates message IDs, keeps queued messages across
+        restarts, and parks after its idle timeout. Each message runs in a fresh agent thread with
+        no memory of earlier turns; use a conversational agent when the thread should remember them.
         Submit messages with <code>submitAgentMessage</code>.
       </p>
       <p>
@@ -95,20 +144,20 @@ await looms.signal(runId, [stopAgentTurn()])`}</CodeBlock>
         to a follow-up if it arrives too late. A next-turn message becomes context without starting
         a turn.
       </p>
-      <CodeBlock lang="ts">{`const session = defineAgentSession({
-  name: 'support-session',
+      <CodeBlock lang="ts">{`const inbox = defineInbox({
+  name: 'support-inbox',
   agent: supportAgent,
   idleTimeoutMs: 30 * 60_000,
 })
 
-const { runId } = await looms.start(session, {})
+const { runId } = await looms.start(inbox, {})
 await looms.signal(runId, [
   submitAgentMessage(
     { messageId: 'message-1042', text: 'Where is my order?', delivery: 'followUp' },
   ),
 ])`}</CodeBlock>
       <p>
-        Register the session and its pinned agent definition in the agent module. Use stable message
+        Register the inbox and its pinned agent definition in the agent module. Use stable message
         IDs when retrying ingress. Cancelling the active turn leaves queued messages in the mailbox.
       </p>
       <h2 id="tools-and-child-threads">
@@ -122,9 +171,23 @@ await looms.signal(runId, [
         </a>
       </h2>
       <p>
-        A function tool returns JSON. Use <code>asAgentTool</code>, <code>asWorkflowTool</code>,{' '}
-        <code>asEvaluatorTool</code>, or <code>asThreadTool</code> to delegate to a child. Register
-        that child's definition in its owning module. Child execution appears in the same run log.
+        A function tool returns JSON. Its context carries <code>toolCallId</code> and{' '}
+        <code>effectId</code>, both stable when a lost call runs again, so a handler can key an
+        idempotent write on them, and <code>progress({'{ message, data }'})</code>, which reports
+        progress live as an ephemeral <code>agent.tool.progress</code> event.
+      </p>
+      <p>
+        Use <code>asAgentTool</code>, <code>asWorkflowTool</code>, <code>asEvaluatorTool</code>, or{' '}
+        <code>asThreadTool</code> to delegate to a child. Register that child's definition in its
+        owning module. Child execution appears in the same run log. Pass{' '}
+        <code>execution: 'run'</code>, or use <code>asRunTool</code>, to launch the child as a run
+        of its own instead: its id is derived from the agent's run and the tool call, so a call
+        delivered again finds the run it started, and the child records the agent's run as{' '}
+        <code>launchedBy</code>. The subagent depth limit holds across runs.
+      </p>
+      <p>
+        An effects tool's <code>effects(input, ctx)</code> and <code>waitOn(ctx)</code> see the
+        call's <code>toolCallId</code>, so a tool can wait for the one event that answers this call.
       </p>
       <p>
         Validate tool inputs and check permissions in your application. A model's request to perform
@@ -150,9 +213,19 @@ await looms.signal(runId, [
         <code>maxTurns</code> defaults to 20 and counts model turns. An agent that runs one task
         counts every turn of its thread. A conversational agent counts from its latest user message
         or steer, so the limit bounds the turns spent on one reply and a long conversation does not
-        run out. Exceeding the limit fails the thread with <code>Max turns exceeded</code>. The{' '}
+        run out. Exceeding the limit fails a one-task agent's thread with{' '}
+        <code>Max turns exceeded</code>; a conversational agent instead ends the exchange with a{' '}
+        <code>failed</code> reply carrying that error and waits for the next message. The{' '}
         <code>turn</code> that <code>stopWhen</code> receives counts the same way, so{' '}
         <code>stepCountIs(8)</code> on a conversational agent allows eight steps per message.
+      </p>
+      <p>
+        A model call that fails for a transient reason is made again within the turn, by{' '}
+        <code>agent({'{ llmRetry }'})</code> (three calls by default, backing off from one second),
+        and each retry is announced with an ephemeral <code>agent.turn.retrying</code> event. An
+        adapter throws <code>LlmCallError</code> with <code>retryable: false</code> for a request
+        the provider will always refuse, or with <code>retryAfterMs</code> when the provider said
+        how long to wait. A call that still fails ends the exchange the way the turn limit does.
       </p>
       <p>
         Use <code>looms.cancel(runId, threadId?)</code> to request cancellation. External operations

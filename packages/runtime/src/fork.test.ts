@@ -161,7 +161,7 @@ describe('forking a run', () => {
 
     expect(
       (await looms.project(forked.runId, conversation)).lines.map((line) => line.content),
-    ).toEqual(['re: hello', 'more', 're: more'])
+    ).toEqual(['hello', 're: hello', 'more', 're: more'])
 
     await looms.stop()
   })

@@ -1,8 +1,7 @@
 import { Option, Schema } from 'effect'
 
 import {
-  complete,
-  fail,
+  emit,
   invoke,
   parseEffectId,
   type DefinitionStore,
@@ -11,7 +10,12 @@ import {
 } from '@looms/core'
 
 import { channelMatches, type BoardEvent } from './board'
-import { SwarmStartSchema, type SwarmDefinition, type SwarmMember } from './definitions'
+import {
+  DEFAULT_ACTIVATION_RETRIES,
+  SwarmStartSchema,
+  type SwarmDefinition,
+  type SwarmMember,
+} from './definitions'
 import { activateEffect, pullEffect } from './effects'
 import { swarmModule } from './scope'
 
@@ -27,6 +31,10 @@ export interface SwarmMemberState {
   readonly batch: readonly BoardEvent[] | null
   /** The member's run in progress. */
   readonly runId: string | null
+  /** The events the run in progress was woken for, delivered again if it fails. */
+  readonly delivered: readonly BoardEvent[]
+  /** Runs that have failed in a row over the same events. */
+  readonly failures: number
   /** The member is not woken again before this time. Set when a run of a resting member ends. */
   readonly restUntil: number | null
   /** Events that overflowed the inbox. */
@@ -35,6 +43,8 @@ export interface SwarmMemberState {
 }
 
 export interface SwarmState {
+  /** Counts the swarm's starts in this run, from 1. `restart()` begins the next one. */
+  readonly generation: number
   readonly definitionName: string
   readonly definitionVersion: string
   readonly board: string
@@ -51,8 +61,14 @@ export interface SwarmState {
   /** Something may have been written while a pull was in flight, so pull once more after it. */
   readonly dirty: boolean
   readonly members: { readonly [name: string]: SwarmMemberState }
+  /** Wakes nobody and reads nothing until resumed, keeping its cursor and inboxes. */
+  readonly paused: boolean
+  /** Wakes nobody and reads nothing until restarted. */
   readonly stopped: boolean
+  /** Why the swarm cannot go on, such as a board that refused it. It waits for a restart. */
   readonly invalid: string | null
+  /** `swarm.halted` has recorded `invalid`. */
+  readonly halted: boolean
 }
 
 const decodeStart = Schema.decodeUnknownOption(SwarmStartSchema)
@@ -62,6 +78,8 @@ const EMPTY_MEMBER: SwarmMemberState = {
   inbox: [],
   batch: null,
   runId: null,
+  delivered: [],
+  failures: 0,
   restUntil: null,
   dropped: 0,
   lastError: null,
@@ -130,6 +148,34 @@ function deliver(
   return { ...state.members, ...Object.fromEntries(woken) }
 }
 
+/**
+ * A member whose run has ended. A run that failed did not deal with what it was woken for, so
+ * those events go back to the front of its inbox and wake it again, up to `retries` times in a
+ * row. After that they are dropped and counted, and the member waits for something new.
+ */
+function settled(member: SwarmMemberState, failed: boolean, retries: number): SwarmMemberState {
+  const { delivered, failures } = member
+
+  if (!failed || delivered.length === 0) {
+    return { ...member, delivered: [], failures: 0 }
+  }
+
+  if (failures >= retries) {
+    return { ...member, delivered: [], failures: 0, dropped: member.dropped + delivered.length }
+  }
+
+  const inbox = [...delivered, ...member.inbox]
+  const overflow = Math.max(0, inbox.length - INBOX_LIMIT)
+
+  return {
+    ...member,
+    delivered: [],
+    failures: failures + 1,
+    inbox: inbox.slice(overflow),
+    dropped: member.dropped + overflow,
+  }
+}
+
 /** Whether the member is idle with board activity it has not been woken for. */
 function waiting(member: SwarmMemberState): boolean {
   return member.batch === null && member.runId === null && member.inbox.length > 0
@@ -149,7 +195,7 @@ function nextRestEnd(state: SwarmState): number | null {
  * reducer, so the activation effect has the same input however often its thread is asked for it.
  */
 function cutBatches(state: SwarmState, now: number): SwarmState {
-  if (state.stopped) {
+  if (state.stopped || state.paused || state.invalid !== null) {
     return state
   }
 
@@ -175,9 +221,23 @@ function cutBatches(state: SwarmState, now: number): SwarmState {
   return changed ? { ...state, members } : state
 }
 
-/** Ask for a pull now, or after the pull in flight when one may already be reading the board. */
-function requestPull(state: SwarmState): SwarmState {
-  return state.pullNow ? { ...state, dirty: true } : { ...state, pullNow: true }
+/** When the swarm reads the board next if nothing asks it to sooner, or null if it waits. */
+function nextScheduledPull(state: SwarmState): number | null {
+  const times = [state.nextPullAt, nextRestEnd(state)].flatMap((at) => (at === null ? [] : [at]))
+
+  return times.length > 0 ? Math.min(...times) : null
+}
+
+/**
+ * Ask for a pull now, and for one more after the pull in flight when one may already be reading
+ * the board: one asked for now, or a scheduled one whose time has come. That pull may have read
+ * the board before whatever prompted this request was written to it.
+ */
+function requestPull(state: SwarmState, now: number): SwarmState {
+  const scheduled = nextScheduledPull(state)
+  const inFlight = state.pullNow || (scheduled !== null && scheduled <= now)
+
+  return { ...state, pullNow: true, dirty: state.dirty || inFlight }
 }
 
 /** The longest a swarm waits before it tries an unreachable board again. */
@@ -189,8 +249,56 @@ function pullTag(state: SwarmState, when: string): string {
   return `pull:${state.pulls}:${state.pullFailures}:${when}`
 }
 
-function activationTag(member: string, activation: number): string {
-  return `activate:${member}:${activation}`
+/** Activation tags of the first generation keep the form they had before generations. */
+function activationTag(generation: number, member: string, activation: number): string {
+  const tag = `activate:${member}:${activation}`
+
+  return generation > 1 ? `${tag}@${generation}` : tag
+}
+
+function unknownDefinition(name: string, version: string): string {
+  return `Unknown swarm definition "${name}@${version}"`
+}
+
+/**
+ * The next generation. Members still mid-run keep their run, so they are not woken again before
+ * it ends; everything else about them starts over.
+ */
+function nextGeneration(
+  state: SwarmState,
+  restart: { readonly board?: string; readonly after?: string | null },
+  known: boolean,
+): SwarmState {
+  const board = restart.board ?? state.board
+
+  const after =
+    restart.after === undefined ? (board === state.board ? state.cursor : null) : restart.after
+
+  const members: { [name: string]: SwarmMemberState } = {}
+
+  for (const [name, member] of Object.entries(state.members)) {
+    if (member.runId !== null) {
+      members[name] = { ...EMPTY_MEMBER, runId: member.runId }
+    }
+  }
+
+  return {
+    ...state,
+    generation: state.generation + 1,
+    board,
+    cursor: after,
+    // A pull still in flight answers for the earlier generation, so it is ignored.
+    pulls: state.pulls + 1,
+    pullFailures: 0,
+    pullNow: true,
+    nextPullAt: null,
+    dirty: false,
+    members,
+    paused: false,
+    stopped: false,
+    invalid: known ? null : unknownDefinition(state.definitionName, state.definitionVersion),
+    halted: false,
+  }
 }
 
 export function createSwarmThread(
@@ -200,12 +308,15 @@ export function createSwarmThread(
     kind: 'swarm',
     input: SwarmStartSchema,
     forgetsCompletedEffects: true,
+    // A failed activation is recorded on its member, and the swarm goes on.
+    handlesEffectFailures: true,
     initialState: (ctx): SwarmState => {
       const definition = definitions.get(ctx.definitionName, ctx.definitionVersion)
       const start = Option.getOrUndefined(decodeStart(ctx.input))
       const config = start && start !== null ? start : {}
 
       return {
+        generation: 1,
         definitionName: ctx.definitionName,
         definitionVersion: ctx.definitionVersion,
         board: config.board ?? ctx.runId,
@@ -216,10 +327,10 @@ export function createSwarmThread(
         nextPullAt: null,
         dirty: false,
         members: {},
+        paused: false,
         stopped: false,
-        invalid: definition
-          ? null
-          : `Unknown swarm definition "${ctx.definitionName}@${ctx.definitionVersion}"`,
+        invalid: definition ? null : unknownDefinition(ctx.definitionName, ctx.definitionVersion),
+        halted: false,
       }
     },
     step(state, event, ctx) {
@@ -251,7 +362,11 @@ export function createSwarmThread(
         case 'swarm.member.activated': {
           const member = state.members[event.payload.member]
 
-          if (!member || member.activations !== event.payload.activation) {
+          if (
+            !member ||
+            member.activations !== event.payload.activation ||
+            (event.payload.generation ?? 1) !== state.generation
+          ) {
             return state
           }
 
@@ -263,7 +378,7 @@ export function createSwarmThread(
                 ...member,
                 batch: null,
                 runId: event.payload.runId,
-                lastError: null,
+                delivered: member.batch ?? [],
               },
             },
           }
@@ -280,24 +395,33 @@ export function createSwarmThread(
 
           const [name, member] = entry
 
-          const rest = definitions
+          const defined = definitions
             .get(state.definitionName, state.definitionVersion)
-            ?.members.find((item) => item.name === name)?.restMs
+            ?.members.find((item) => item.name === name)
+
+          const rest = defined?.restMs
 
           // The member most likely wrote to the board, so read it again before going idle.
           return cutBatches(
-            requestPull({
-              ...state,
-              members: {
-                ...state.members,
-                [name]: {
-                  ...member,
-                  runId: null,
-                  restUntil: rest === undefined ? null : event.ts + rest,
-                  lastError: event.payload.error,
+            requestPull(
+              {
+                ...state,
+                members: {
+                  ...state.members,
+                  [name]: {
+                    ...settled(
+                      member,
+                      event.payload.status === 'failed' && !state.stopped,
+                      defined?.retries ?? DEFAULT_ACTIVATION_RETRIES,
+                    ),
+                    runId: null,
+                    restUntil: rest === undefined ? null : event.ts + rest,
+                    lastError: event.payload.error,
+                  },
                 },
               },
-            }),
+              event.ts,
+            ),
             event.ts,
           )
         }
@@ -309,7 +433,11 @@ export function createSwarmThread(
             // A board that refuses the swarm will refuse it again, so the swarm fails where
             // someone will see it. An unreachable board is tried again, less and less often.
             if (event.payload.nonRetryable) {
-              return { ...state, invalid: event.payload.error || 'the board refused the swarm' }
+              return {
+                ...state,
+                invalid: event.payload.error || 'the board refused the swarm',
+                halted: false,
+              }
             }
 
             const backoff = Math.min(PULL_BACKOFF_MS * 2 ** state.pullFailures, MAX_PULL_BACKOFF_MS)
@@ -324,7 +452,8 @@ export function createSwarmThread(
 
           const entry = Object.entries(state.members).find(
             ([name, member]) =>
-              member.batch !== null && tag === activationTag(name, member.activations),
+              member.batch !== null &&
+              tag === activationTag(state.generation, name, member.activations),
           )
 
           if (!entry || event.threadId !== ctx.threadId) {
@@ -333,7 +462,8 @@ export function createSwarmThread(
 
           const [name, member] = entry
 
-          // The activation could not start. Drop its batch so the member can be woken again.
+          // The activation could not start. Drop its batch so the member can be woken again by
+          // what reaches the board next.
           return cutBatches(
             {
               ...state,
@@ -352,39 +482,65 @@ export function createSwarmThread(
         }
 
         case 'swarm.nudged':
-          return state.stopped ? state : requestPull(state)
+          return state.stopped || state.invalid !== null ? state : requestPull(state, event.ts)
+
+        case 'swarm.paused':
+          return state.stopped || state.invalid !== null ? state : { ...state, paused: true }
+
+        case 'swarm.resumed':
+          return state.paused
+            ? cutBatches(requestPull({ ...state, paused: false }, event.ts), event.ts)
+            : state
 
         case 'swarm.stopped': {
+          if (state.invalid !== null) {
+            return state
+          }
+
           const members: { [name: string]: SwarmMemberState } = {}
 
           for (const [name, member] of Object.entries(state.members)) {
             members[name] = { ...member, batch: null, inbox: [] }
           }
 
-          return { ...state, stopped: true, members }
+          return { ...state, stopped: true, paused: false, members }
         }
+
+        case 'swarm.restarted': {
+          const known = definitions.get(state.definitionName, state.definitionVersion) !== undefined
+
+          return nextGeneration(state, event.payload, known)
+        }
+
+        case 'swarm.halted':
+          return event.payload.generation === state.generation ? { ...state, halted: true } : state
 
         default:
           return state
       }
     },
     effects(state): RuntimeEffect[] {
-      if (state.invalid) {
-        return [fail(state.invalid)]
+      // A halted, stopped or paused swarm keeps its run open and waits for a signal. Members
+      // that are mid-run finish on their own.
+      if (state.invalid !== null) {
+        return state.halted
+          ? []
+          : [
+              emit(
+                swarmModule.input('halted', {
+                  error: state.invalid,
+                  generation: state.generation,
+                }),
+                `halt:${state.generation}`,
+              ),
+            ]
+      }
+
+      if (state.stopped || state.paused) {
+        return []
       }
 
       const members = Object.entries(state.members)
-
-      if (state.stopped) {
-        // Let members that are mid-run finish before the swarm completes.
-        return members.some(([, member]) => member.runId !== null)
-          ? []
-          : [
-              complete({
-                activations: members.reduce((total, [, member]) => total + member.activations, 0),
-              }),
-            ]
-      }
 
       const definition = {
         definitionName: state.definitionName,
@@ -395,14 +551,11 @@ export function createSwarmThread(
       const pull = { ...definition, board: state.board, after: state.cursor, pull: state.pulls }
 
       // A resting member is woken by the pull that follows its rest, so one is due by then.
-      const restEnd = nextRestEnd(state)
-      const times = [state.nextPullAt, restEnd].flatMap((at) => (at === null ? [] : [at]))
+      const at = nextScheduledPull(state)
 
       if (state.pullNow) {
         effects.push(invoke(pullEffect, pull, pullTag(state, 'now')))
-      } else if (times.length > 0) {
-        const at = Math.min(...times)
-
+      } else if (at !== null) {
         effects.push(invoke(pullEffect, pull, pullTag(state, String(at)), { at }))
       }
 
@@ -416,9 +569,14 @@ export function createSwarmThread(
                 board: state.board,
                 member: name,
                 activation: member.activations,
+                generation: state.generation,
                 events: member.batch,
+                retry:
+                  member.failures > 0
+                    ? { attempt: member.failures, error: member.lastError }
+                    : undefined,
               },
-              activationTag(name, member.activations),
+              activationTag(state.generation, name, member.activations),
             ),
           )
         }
