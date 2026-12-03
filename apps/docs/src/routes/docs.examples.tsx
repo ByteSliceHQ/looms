@@ -1,9 +1,9 @@
 import { createFileRoute, Link } from '@tanstack/react-router'
 
-import agentSession from '../../../../examples/agent-session.ts?raw'
 import approvalExample from '../../../../examples/approval.ts?raw'
 import customThread from '../../../../examples/custom-thread.ts?raw'
 import evaluatorExample from '../../../../examples/evaluator.ts?raw'
+import inbox from '../../../../examples/inbox.ts?raw'
 import workflowExample from '../../../../examples/workflow.ts?raw'
 import { CodeBlock } from '../components/code-block'
 import { pageHead } from '../page-head'
@@ -26,17 +26,17 @@ function Examples() {
       <CodeBlock lang="bash">{`npm install @swirls/looms zod
 # Save one of the files below, then:
 bun approval.ts`}</CodeBlock>
-      <h2 id="agent-session">
-        Durable agent session
-        <a className="heading-anchor" href="#agent-session" aria-label="Link to this section">
+      <h2 id="inbox">
+        Durable inbox
+        <a className="heading-anchor" href="#inbox" aria-label="Link to this section">
           #
         </a>
       </h2>
       <p>
-        The session keeps an ordered mailbox around a pinned agent. Each message has a stable ID, so
-        retrying delivery does not create another turn.
+        An inbox queues messages in order in front of a pinned agent. Each message has a stable ID,
+        so retrying delivery does not create another turn.
       </p>
-      <CodeBlock lang="ts" code={agentSession} />
+      <CodeBlock lang="ts" code={inbox} />
       <h2 id="approval">
         Approve or reject
         <a className="heading-anchor" href="#approval" aria-label="Link to this section">

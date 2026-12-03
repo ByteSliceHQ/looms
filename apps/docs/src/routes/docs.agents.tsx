@@ -85,14 +85,14 @@ await looms.signal(runId, [userMessage({ id: 'msg-1042', content: 'Where is my o
         Signal <code>stopAgentTurn()</code> to end the turn in progress without ending the run. The
         agent aborts its in-flight model call or tool, cancels child threads its tool calls started
         along with anything they started, answers open tool calls with a stopped result, and waits
-        for the next message. The same signal sent to an agent session cancels its active turn and
-        keeps the session open. Use <code>looms.cancel</code> to end the run instead.
+        for the next message. The same signal sent to an inbox cancels its active turn and keeps the
+        inbox open. Use <code>looms.cancel</code> to end the run instead.
       </p>
       <p>
         <code>steer({'{ content }'})</code> interrupts by default: it ends the turn the same way,
         then starts a new turn with the steering message. The <code>turnActivity</code> projection
-        reports whether the root agent or session has a turn in progress, so a UI knows when to show
-        a Stop button.
+        reports whether the root agent or inbox has a turn in progress, so a UI knows when to show a
+        Stop button.
       </p>
       <CodeBlock lang="ts">{`import { stopAgentTurn } from '@swirls/looms/agent'
 
@@ -125,15 +125,17 @@ await looms.signal(runId, [stopAgentTurn()])`}</CodeBlock>
     \`Answer a \${input.tier} customer of \${attributes.tenant}.\`,
   settings: { temperature: 0.2, maxTokens: 1024 },
 })`}</CodeBlock>
-      <h2 id="agent-sessions">
-        Agent sessions
-        <a className="heading-anchor" href="#agent-sessions" aria-label="Link to this section">
+      <h2 id="inboxes">
+        Inboxes
+        <a className="heading-anchor" href="#inboxes" aria-label="Link to this section">
           #
         </a>
       </h2>
       <p>
-        Use <code>defineAgentSession</code> when messages need a durable mailbox. A session admits
-        one turn at a time, deduplicates message IDs, and keeps queued messages across restarts.
+        Use <code>defineInbox</code> when messages need a durable queue in front of an agent. An
+        inbox admits one turn at a time, deduplicates message IDs, keeps queued messages across
+        restarts, and parks after its idle timeout. Each message runs in a fresh agent thread with
+        no memory of earlier turns; use a conversational agent when the thread should remember them.
         Submit messages with <code>submitAgentMessage</code>.
       </p>
       <p>
@@ -142,20 +144,20 @@ await looms.signal(runId, [stopAgentTurn()])`}</CodeBlock>
         to a follow-up if it arrives too late. A next-turn message becomes context without starting
         a turn.
       </p>
-      <CodeBlock lang="ts">{`const session = defineAgentSession({
-  name: 'support-session',
+      <CodeBlock lang="ts">{`const inbox = defineInbox({
+  name: 'support-inbox',
   agent: supportAgent,
   idleTimeoutMs: 30 * 60_000,
 })
 
-const { runId } = await looms.start(session, {})
+const { runId } = await looms.start(inbox, {})
 await looms.signal(runId, [
   submitAgentMessage(
     { messageId: 'message-1042', text: 'Where is my order?', delivery: 'followUp' },
   ),
 ])`}</CodeBlock>
       <p>
-        Register the session and its pinned agent definition in the agent module. Use stable message
+        Register the inbox and its pinned agent definition in the agent module. Use stable message
         IDs when retrying ingress. Cancelling the active turn leaves queued messages in the mailbox.
       </p>
       <h2 id="tools-and-child-threads">

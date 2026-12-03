@@ -47,7 +47,7 @@ await looms.signal(runId, [
 ])
 ```
 
-`steer`, agent session messages and thread input shaped `{ text, attachments }` take the same list. Tell the adapter how to read a reference when it builds a model call:
+`steer`, inbox messages and thread input shaped `{ text, attachments }` take the same list. Tell the adapter how to read a reference when it builds a model call:
 
 ```ts
 const llm = vercelLlm({

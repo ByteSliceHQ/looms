@@ -26,7 +26,7 @@ export function demoModules(
       llm: options.llm ?? demoLlm,
       definitions: [
         ...definitions.filter(
-          (definition) => definition.kind === 'agent' || definition.kind === 'agent-session',
+          (definition) => definition.kind === 'agent' || definition.kind === 'inbox',
         ),
         ...(options.agents ?? []),
       ],
