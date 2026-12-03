@@ -130,7 +130,8 @@ try {
     const entryRoot = join(packageRoot, 'dist', entry)
 
     for (const file of new Bun.Glob('**/*.js').scanSync(entryRoot)) {
-      if (file.startsWith('debugger/')) {
+      // An entry's `debugger` and `react` subpaths are its UI, imported only by a host that asks for them.
+      if (file.startsWith('debugger/') || file.startsWith('react/')) {
         continue
       }
 
