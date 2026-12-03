@@ -27,12 +27,12 @@ import {
 import { useLiveFold, useProjection, useRunStore, useRunSummary } from '@looms/react'
 
 import { conversation, turnActivity } from '../projections'
-import { agentSessionMessageEvents, stopAgentTurn, userMessage } from '../signals'
+import { inboxMessageEvents, stopAgentTurn, userMessage } from '../signals'
 import type { AgentMessageDelivery, Message, ToolCall } from '../types'
 import { streamingText } from './streaming-text'
 
-/** Child thread of the session turn that is still open, from the events the store already has. */
-function activeSessionChild(
+/** Child thread of the inbox turn that is still open, from the events the store already has. */
+function activeInboxChild(
   events: readonly { type: string; payload: JsonValue }[],
 ): string | undefined {
   let child: string | undefined
@@ -42,18 +42,14 @@ function activeSessionChild(
       continue
     }
 
-    if (event.type === 'agent.session.turn.started' && isJsonString(event.payload.childThreadId)) {
+    if (event.type === 'agent.inbox.turn.started' && isJsonString(event.payload.childThreadId)) {
       child = event.payload.childThreadId
       continue
     }
 
     const tag = event.payload.tag
 
-    if (
-      event.type === 'runtime.wait.satisfied' &&
-      isJsonObject(tag) &&
-      tag.kind === 'agent-session-turn'
-    ) {
+    if (event.type === 'runtime.wait.satisfied' && isJsonObject(tag) && tag.kind === 'inbox-turn') {
       child = undefined
     }
   }
@@ -287,13 +283,13 @@ export function AgentChat(context: WorkspaceContext) {
   const [draft, setDraft] = useState('')
   const [delivery, setDelivery] = useState<AgentMessageDelivery>('followUp')
   const { start, pending, error } = useStartRun(context)
-  const session = definition.kind === 'agent-session'
+  const inbox = definition.kind === 'inbox'
   const form = inputForm(definition.inputSchema)
-  const chat = session || messageInput(form, '') !== undefined
+  const chat = inbox || messageInput(form, '') !== undefined
 
   function send() {
     const content = draft.trim()
-    const input = session ? null : messageInput(form, content)
+    const input = inbox ? null : messageInput(form, content)
 
     if (!content || input === undefined) {
       return
@@ -303,11 +299,11 @@ export function AgentChat(context: WorkspaceContext) {
 
     start(
       input,
-      session
+      inbox
         ? (started) =>
             client.signal(
               started.runId,
-              agentSessionMessageEvents(
+              inboxMessageEvents(
                 { messageId: client.ids.create('event'), text: content },
                 { threadId: started.threadId },
               ),
@@ -335,7 +331,7 @@ export function AgentChat(context: WorkspaceContext) {
       {runId ? (
         <FollowUp
           runId={runId}
-          session={session}
+          inbox={inbox}
           delivery={delivery}
           setDelivery={setDelivery}
           startError={error}
@@ -358,7 +354,7 @@ export function AgentChat(context: WorkspaceContext) {
 
 interface ReplyProps {
   runId: string
-  session: boolean
+  inbox: boolean
   delivery: AgentMessageDelivery
   setDelivery: (delivery: AgentMessageDelivery) => void
   startError: string | null
@@ -414,7 +410,7 @@ function ContinueRun({
   )
 }
 
-function Reply({ runId, session, delivery, setDelivery, startError }: ReplyProps) {
+function Reply({ runId, inbox, delivery, setDelivery, startError }: ReplyProps) {
   const { client } = useDebugger()
   const store = useRunStore(runId)
   const { rootThreadId, status, finished } = useRunSummary(store)
@@ -448,14 +444,14 @@ function Reply({ runId, session, delivery, setDelivery, startError }: ReplyProps
     setPending(true)
     setError(null)
 
-    const events = session
-      ? agentSessionMessageEvents(
+    const events = inbox
+      ? inboxMessageEvents(
           {
             messageId: client.ids.create('event'),
             text: content,
             delivery,
             activeChildThreadId:
-              delivery === 'steer' ? activeSessionChild(store.events()) : undefined,
+              delivery === 'steer' ? activeInboxChild(store.events()) : undefined,
           },
           { threadId: rootThreadId },
         )
@@ -481,7 +477,7 @@ function Reply({ runId, session, delivery, setDelivery, startError }: ReplyProps
       disabled={!rootThreadId || finished}
       placeholder={finished ? `Run ${status}. Start a new run to continue.` : 'Send a follow-up…'}
       error={error ?? startError}
-      toolbar={session ? <DeliverySelect value={delivery} onChange={setDelivery} /> : null}
+      toolbar={inbox ? <DeliverySelect value={delivery} onChange={setDelivery} /> : null}
     />
   )
 }

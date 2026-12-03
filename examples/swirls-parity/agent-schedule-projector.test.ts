@@ -7,8 +7,8 @@ import {
   agent,
   defaultAgentCompactor,
   defineAgent,
-  defineAgentSession,
-  sendAgentSessionMessage,
+  defineInbox,
+  sendInboxMessage,
   stopAgentTurn,
   submitAgentMessage,
   STRUCTURED_OUTPUT_TOOL_NAME,
@@ -57,7 +57,7 @@ describe('swirls-parity agent, schedule, and projector', () => {
     await looms.stop()
   })
 
-  test('an agent session handles many turns, steering, cancellation, and compaction', async () => {
+  test('an inbox handles many turns, steering, cancellation, and compaction', async () => {
     let compacted = 0
     let turnsStarted = 0
 
@@ -91,18 +91,18 @@ describe('swirls-parity agent, schedule, and projector', () => {
       },
     })
 
-    const session = defineAgentSession({
-      name: 'parity-session',
+    const inbox = defineInbox({
+      name: 'parity-inbox',
       agent: responder,
       idleTimeoutMs: 60_000,
     })
 
     const looms = createLooms({
-      modules: [agent({ definitions: [responder, session] })],
+      modules: [agent({ definitions: [responder, inbox] })],
       maxWakeIterations: 2_000,
     })
 
-    const { runId, threadId } = await looms.start(session, null)
+    const { runId, threadId } = await looms.start(inbox, null)
     const batchSize = 25
     const turns = 500
 
@@ -124,7 +124,7 @@ describe('swirls-parity agent, schedule, and projector', () => {
       await waitFor(async () => {
         const events = await looms.getEvents(runId)
 
-        return events.filter((event) => event.type === 'agent.session.turn.closed').length >= target
+        return events.filter((event) => event.type === 'agent.inbox.turn.closed').length >= target
       }, 60_000)
     }
 
@@ -138,7 +138,7 @@ describe('swirls-parity agent, schedule, and projector', () => {
 
     await Bun.sleep(20)
 
-    await sendAgentSessionMessage(looms, runId, 'steer-1', 'change course', {
+    await sendInboxMessage(looms, runId, 'steer-1', 'change course', {
       delivery: 'steer',
       threadId,
     })
@@ -157,7 +157,7 @@ describe('swirls-parity agent, schedule, and projector', () => {
     await slowTurn
 
     const events = await looms.getEvents(runId)
-    const closed = events.filter((event) => event.type === 'agent.session.turn.closed')
+    const closed = events.filter((event) => event.type === 'agent.inbox.turn.closed')
 
     expect(closed.length).toBeGreaterThanOrEqual(turns)
     expect(events.some((event) => event.type === 'agent.turn.usage')).toBe(true)

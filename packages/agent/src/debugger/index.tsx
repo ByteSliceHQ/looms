@@ -8,7 +8,7 @@ import { TokenUsageView } from './token-usage'
 export const agentDebugger: DebuggerPlugin = {
   name: 'agent',
   families: [{ family: 'agent', color: 'oklch(0.74 0.12 240)', summarize: summarizeAgentEvent }],
-  workspace: { kinds: ['agent', 'agent-session'], component: AgentChat },
+  workspace: { kinds: ['agent', 'inbox'], component: AgentChat },
   projections: [{ name: tokenUsage.name, component: TokenUsageView }],
   headlessProjections: [agentReplies.name, conversation.name, turnActivity.name],
 }

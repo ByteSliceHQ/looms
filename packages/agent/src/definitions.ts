@@ -409,26 +409,26 @@ export interface AgentDefinition<
 
 export type AnyAgentDefinition = AgentDefinition
 
-export interface AgentSessionDefinition<TName extends string = string> {
-  readonly kind: 'agent-session'
+export interface InboxDefinition<TName extends string = string> {
+  readonly kind: 'inbox'
   readonly name: TName
   readonly version: string
   readonly description?: string
-  /** The agent definition is pinned when the session definition is created. */
+  /** The agent definition is pinned when the inbox definition is created. */
   readonly agent: Pick<AgentDefinition, 'kind' | 'name' | 'version'>
   /** Max idle milliseconds before parking. Zero waits indefinitely. */
   readonly idleTimeoutMs: number
 }
 
-export function defineAgentSession<TName extends string>(def: {
+export function defineInbox<TName extends string>(def: {
   readonly name: TName
   readonly description?: string
   readonly agent: Pick<AgentDefinition, 'kind' | 'name' | 'version'>
   readonly version?: string
   readonly idleTimeoutMs?: number
-}): AgentSessionDefinition<TName> {
+}): InboxDefinition<TName> {
   const definition = {
-    kind: 'agent-session' as const,
+    kind: 'inbox' as const,
     name: def.name,
     version: def.version ?? DEFAULT_DEFINITION_VERSION,
     agent: {

@@ -225,9 +225,9 @@ export interface AgentState {
 }
 
 export type AgentMessageDelivery = 'steer' | 'followUp' | 'nextTurn'
-export type AgentSessionTurnStatus = 'completed' | 'failed' | 'cancelled'
+export type InboxTurnStatus = 'completed' | 'failed' | 'cancelled'
 
-export interface AgentSessionMessage {
+export interface InboxMessage {
   readonly messageId: string
   readonly text: string
   readonly attachments?: readonly Attachment[]
@@ -235,28 +235,28 @@ export interface AgentSessionMessage {
   readonly steeredIntoMessageId?: string
 }
 
-export interface AgentSessionActiveTurn {
+export interface InboxActiveTurn {
   readonly messageId: string
   readonly childThreadId: string
   readonly text: string
   readonly attachments?: readonly Attachment[]
 }
 
-export interface AgentSessionClosure {
+export interface InboxClosure {
   readonly messageId: string
-  readonly status: AgentSessionTurnStatus
+  readonly status: InboxTurnStatus
   readonly error?: string
 }
 
-export interface AgentSessionState {
+export interface InboxState {
   readonly definitionName: string
   readonly definitionVersion: string
-  readonly pendingMessages: AgentSessionMessage[]
-  readonly nextTurnMessages: AgentSessionMessage[]
+  readonly pendingMessages: InboxMessage[]
+  readonly nextTurnMessages: InboxMessage[]
   readonly processedMessageIds: string[]
-  readonly activeTurn: AgentSessionActiveTurn | null
-  readonly pendingSteerDeliveries: AgentSessionMessage[]
-  readonly pendingClosures: AgentSessionClosure[]
+  readonly activeTurn: InboxActiveTurn | null
+  readonly pendingSteerDeliveries: InboxMessage[]
+  readonly pendingClosures: InboxClosure[]
   readonly lastSequence: number
   readonly idleTimeoutMs: number
   readonly idleDeadlineAt: number | null
@@ -264,7 +264,7 @@ export interface AgentSessionState {
   readonly cancelling: boolean
 }
 
-export interface AgentSessionSnapshot {
+export interface InboxSnapshot {
   readonly activeTurnId: string | null
   readonly activeChildThreadId: string | null
   readonly pendingMessageCount: number

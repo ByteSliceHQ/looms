@@ -91,7 +91,7 @@ export const AgentSteeredPayloadSchema = Schema.Struct({
   interrupt: Schema.optional(Schema.Boolean),
 })
 
-export const AgentSessionDeliverySchema = Schema.Union([
+export const InboxDeliverySchema = Schema.Union([
   Schema.Literal('steer'),
   Schema.Literal('followUp'),
   Schema.Literal('nextTurn'),
@@ -99,25 +99,25 @@ export const AgentSessionDeliverySchema = Schema.Union([
 
 export const AgentTurnStoppedPayloadSchema = Schema.Struct({})
 
-export const AgentSessionMessageSubmittedPayloadSchema = Schema.Struct({
+export const InboxMessageSubmittedPayloadSchema = Schema.Struct({
   messageId: Schema.String,
   text: Schema.String,
   attachments: Schema.optional(Schema.Array(AttachmentSchema)),
-  delivery: Schema.optional(AgentSessionDeliverySchema),
+  delivery: Schema.optional(InboxDeliverySchema),
   activeChildThreadId: Schema.optional(Schema.String),
 })
 
-export const AgentSessionSteerDeliveredPayloadSchema = Schema.Struct({
+export const InboxSteerDeliveredPayloadSchema = Schema.Struct({
   messageId: Schema.String,
   activeMessageId: Schema.String,
 })
 
-export const AgentSessionTurnStartedPayloadSchema = Schema.Struct({
+export const InboxTurnStartedPayloadSchema = Schema.Struct({
   messageId: Schema.String,
   childThreadId: Schema.String,
 })
 
-export const AgentSessionTurnClosedPayloadSchema = Schema.Struct({
+export const InboxTurnClosedPayloadSchema = Schema.Struct({
   messageId: Schema.String,
   status: Schema.Union([
     Schema.Literal('completed'),
@@ -127,7 +127,7 @@ export const AgentSessionTurnClosedPayloadSchema = Schema.Struct({
   error: Schema.optional(Schema.String),
 })
 
-export const AgentSessionCancelRequestedPayloadSchema = Schema.Struct({})
+export const InboxCancelRequestedPayloadSchema = Schema.Struct({})
 
 export const AgentSpawnRequestedPayloadSchema = Schema.Struct({
   childThreadId: Schema.String,
@@ -199,11 +199,11 @@ export const agentCatalog = defineEventCatalog('agent', {
   reply: AgentReplyPayloadSchema,
   steered: AgentSteeredPayloadSchema,
   'turn.stopped': AgentTurnStoppedPayloadSchema,
-  'session.message.submitted': AgentSessionMessageSubmittedPayloadSchema,
-  'session.steer.delivered': AgentSessionSteerDeliveredPayloadSchema,
-  'session.turn.started': AgentSessionTurnStartedPayloadSchema,
-  'session.turn.closed': AgentSessionTurnClosedPayloadSchema,
-  'session.cancel.requested': AgentSessionCancelRequestedPayloadSchema,
+  'inbox.message.submitted': InboxMessageSubmittedPayloadSchema,
+  'inbox.steer.delivered': InboxSteerDeliveredPayloadSchema,
+  'inbox.turn.started': InboxTurnStartedPayloadSchema,
+  'inbox.turn.closed': InboxTurnClosedPayloadSchema,
+  'inbox.cancel.requested': InboxCancelRequestedPayloadSchema,
   'spawn.requested': AgentSpawnRequestedPayloadSchema,
   'effects.requested': AgentEffectsRequestedPayloadSchema,
   lineage: AgentLineagePayloadSchema,
