@@ -414,6 +414,7 @@ describe('run tools', () => {
     const expected = childRunIdFor(typeIds, runId, 'call_1')
 
     expect(spawn).toMatchObject({ execution: 'run', childRunId: expected })
+
     expect(payloadOf(of(events, 'agent.tool.result')[0])).toMatchObject({
       name: 'double',
       result: 4,
@@ -448,6 +449,7 @@ describe('run tools', () => {
 
     const events = await looms.getEvents(runId)
     expect((await looms.getRun(runId)).status).toBe('running')
+
     expect(payloadOf(of(events, 'agent.tool.result')[0])).toMatchObject({
       name: 'double',
       result: null,

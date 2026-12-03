@@ -640,6 +640,7 @@ export const agentThread = agentModule.thread<AgentState>({
 
     for (const spawnReq of state.pendingSpawns) {
       const waitId = createWaitId(ctx.threadId, `spawn_${spawnReq.childThreadId}`)
+
       const tag = {
         toolCallId: spawnReq.toolCallId,
         name: spawnReq.toolName ?? spawnReq.definitionName,
