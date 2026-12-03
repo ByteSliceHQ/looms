@@ -512,6 +512,7 @@ function runCallLlm(args: {
     if (completeThread) {
       const text = result.message.content
       // Text output is the reply's text, whatever else the adapter returned beside it.
+
       const output =
         structuredOutput ?? (definition.outputText ? text : (result.output ?? { text }))
 
