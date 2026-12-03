@@ -147,6 +147,12 @@ export const agentThread = agentModule.thread<AgentState>({
         const line = inputToLine(input)
         const lines = line ? [line] : state.lines
 
+        // A conversation started on a message the caller named awaits the reply to it.
+        const messageId =
+          Predicate.isObject(input) && Predicate.isString(input.messageId)
+            ? input.messageId
+            : undefined
+
         return {
           ...state,
           definitionName: defName,
@@ -154,6 +160,7 @@ export const agentThread = agentModule.thread<AgentState>({
           input,
           lines,
           needsLlmCall: true,
+          awaitingReply: awaiting(state.awaitingReply, messageId),
         }
       }
 

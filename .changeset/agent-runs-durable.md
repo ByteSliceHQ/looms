@@ -4,7 +4,7 @@
 
 Agents that a host can run as durable, streamed conversations, with tools that start runs of their own.
 
-- **Replies.** `userMessage` takes an `id`. A message sent again under the same id is appended once. Every exchange now ends with a durable `agent.reply` event (`status` `answered`, `stopped` or `failed`, `text`, `answered`: the message ids it covers, `replyTo`: the latest of them, and the structured `output` when there is one), so a caller can wait for the answer to its own message.
+- **Replies.** `userMessage` takes an `id`. A message sent again under the same id is appended once. Every exchange now ends with a durable `agent.reply` event (`status` `answered`, `stopped` or `failed`, `text`, `answered`: the message ids it covers, `replyTo`: the latest of them, and the structured `output` when there is one), so a caller can wait for the answer to its own message. A run started on `{ text, messageId }` awaits the reply to that message too.
 - **Instructions and settings.** `instructions` can be a function of the run's input, attributes and turn, built before every turn. New `settings` (`temperature`, `maxTokens`) and `provider` reach the adapter as `LlmCompleteArgs.settings` and `LlmCompleteArgs.provider`.
 - **Text output.** `outputText: true` completes an agent with its reply's text as the output instead of `{ text }`.
 - **Model retries.** A model call that fails for a transient reason is made again within the turn, as `agent({ llmRetry })` allows (`DEFAULT_LLM_RETRY`: three calls, backing off from one second). Each retry emits an ephemeral `agent.turn.retrying`. Adapters throw the new `LlmCallError` with `retryable: false` for a request the provider always refuses, or `retryAfterMs`.

@@ -109,6 +109,22 @@ describe('agent replies', () => {
     await looms.stop()
   })
 
+  test('the first reply names the message the run was started on', async () => {
+    const chat = defineAgent({ name: 'first-reply', instructions: 'x', conversational: true })
+    const { llm } = scripted()
+    const looms = createLooms({ modules: [agent({ definitions: [chat], llm })] })
+    const { runId } = await looms.start(chat, { text: 'hello', messageId: 'msg_0' })
+    const events = await looms.getEvents(runId)
+
+    expect(payloadOf(of(events, 'agent.reply')[0])).toMatchObject({
+      text: 're: hello',
+      answered: ['msg_0'],
+      replyTo: 'msg_0',
+    })
+
+    await looms.stop()
+  })
+
   test('a non-conversational agent replies before its thread completes', async () => {
     const once = defineAgent({ name: 'reply-once', instructions: 'x' })
     const { llm } = scripted()
