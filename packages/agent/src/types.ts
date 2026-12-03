@@ -1,4 +1,4 @@
-import { Effect, Schema } from 'effect'
+import { Effect, Option, Predicate, Schema } from 'effect'
 
 import {
   DEFAULT_DEFINITION_VERSION,
@@ -50,16 +50,79 @@ export const MessageSchema = Schema.Struct({
 })
 export type Message = Schema.Schema.Type<typeof MessageSchema>
 
+/**
+ * The conversation of a run's root agent. `rootThreadId` is set once the run has started; lines
+ * of any other thread, such as an agent the root spawned as a tool, are left out.
+ */
 export const ConversationSchema = Schema.Struct({
   lines: Schema.mutable(Schema.Array(MessageSchema)),
+  rootThreadId: Schema.optional(Schema.String),
 })
 export type ConversationState = Schema.Schema.Type<typeof ConversationSchema>
 
+/**
+ * Tokens one model call used. `input` counts every prompt token, cached ones included, so
+ * `cacheRead` and `cacheWrite` are the parts of it the provider served from or wrote to its
+ * prompt cache. `reasoning` is the part of `output` the model spent thinking, where the provider
+ * reports it. `model` is the model that served the call, which can differ from the one asked for.
+ */
 export const TokenUsageSchema = Schema.Struct({
   input: Schema.Finite,
   output: Schema.Finite,
+  cacheRead: Schema.optional(Schema.Finite),
+  cacheWrite: Schema.optional(Schema.Finite),
+  reasoning: Schema.optional(Schema.Finite),
+  model: Schema.optional(Schema.String),
 })
 export type TokenUsage = Schema.Schema.Type<typeof TokenUsageSchema>
+
+/** Run-wide totals of every model call's usage. */
+export const TokenTotalsSchema = Schema.Struct({
+  input: Schema.Finite,
+  output: Schema.Finite,
+  cacheRead: Schema.optional(Schema.Finite),
+  cacheWrite: Schema.optional(Schema.Finite),
+  reasoning: Schema.optional(Schema.Finite),
+})
+export type TokenTotals = Schema.Schema.Type<typeof TokenTotalsSchema>
+
+/** `total` plus `part`, left absent until some call reports the part. */
+function sumPart(total: number | undefined, part: number | undefined): number | undefined {
+  return part === undefined ? total : (total ?? 0) + part
+}
+
+/** Totals with one more call's usage added. */
+export function addTokenTotals(totals: TokenTotals, usage: TokenUsage): TokenTotals {
+  return {
+    input: totals.input + usage.input,
+    output: totals.output + usage.output,
+    cacheRead: sumPart(totals.cacheRead, usage.cacheRead),
+    cacheWrite: sumPart(totals.cacheWrite, usage.cacheWrite),
+    reasoning: sumPart(totals.reasoning, usage.reasoning),
+  }
+}
+
+/** One reply, as the `agentReplies` projection keeps it. */
+export const ReplySummarySchema = Schema.Struct({
+  turn: Schema.Finite,
+  seq: Schema.Finite,
+  status: Schema.Literals(['answered', 'stopped', 'failed']),
+  text: Schema.String,
+  output: Schema.optional(Schema.Json),
+  error: Schema.optional(Schema.String),
+})
+export type ReplySummary = Schema.Schema.Type<typeof ReplySummarySchema>
+
+/**
+ * The replies of a run's root agent: the latest, and each by the message id it answered, so a
+ * host that sent a message can read its answer without replaying the run.
+ */
+export const AgentRepliesSchema = Schema.Struct({
+  rootThreadId: Schema.optional(Schema.String),
+  last: Schema.NullOr(ReplySummarySchema),
+  byMessage: Schema.Record(Schema.String, ReplySummarySchema),
+})
+export type AgentReplies = Schema.Schema.Type<typeof AgentRepliesSchema>
 
 export const TurnActivitySchema = Schema.Struct({
   rootThreadId: Schema.NullOr(Schema.String),
@@ -88,6 +151,10 @@ export interface AgentPendingSpawn {
   readonly toolCallId: string
   readonly input: JsonValue
   readonly depth?: number
+  /** Set when the child is a run of its own, launched under this id. */
+  readonly childRunId?: string
+  /** The tool the model called, which names the result. Absent in older snapshots. */
+  readonly toolName?: string
 }
 
 export interface AgentPendingEffects {
@@ -116,6 +183,12 @@ export interface AgentState {
   depth: number
   structuredOutput?: JsonValue | null
   alreadyCompactedTurns?: number[]
+  /** Input tokens the latest model call reported; cleared when the conversation is compacted. */
+  lastInputTokens?: number
+  /** When an idle conversation closes, set by its latest reply and cleared by the next message. */
+  closesAt?: number
+  /** The idle timer fired on an idle conversation: the thread completes. */
+  closing?: boolean
   pendingSteer: Message | null
   input: JsonValue
   output: JsonValue | null
@@ -126,6 +199,13 @@ export interface AgentState {
    * Optional so snapshots taken before turns could be abandoned still fold.
    */
   abandonedChildThreadIds?: string[]
+  /** Runs an abandoned turn's tools launched, still to cancel. Optional for older snapshots. */
+  abandonedChildRunIds?: string[]
+  /**
+   * Ids of the messages received since the last `agent.reply`, oldest first. The next reply names
+   * them in `answered`. Optional so snapshots taken before replies were correlated still fold.
+   */
+  awaitingReply?: string[]
   /**
    * Set when a steer arrived during the LLM call. Honored by `agent.turn.settled` after the
    * rest of the turn's events so we do not schedule the next call before `agent.message`.
@@ -213,4 +293,50 @@ export function attachmentsField(value: JsonValue | undefined): { attachments?: 
   const attachments = attachmentsFrom(value)
 
   return attachments.length > 0 ? { attachments } : {}
+}
+
+/** The first user line of an agent started on `input`: a string, or `{ text | task | topic | prompt, attachments? }`. */
+const decodeHistory = Schema.decodeUnknownOption(Schema.Array(MessageSchema))
+
+/**
+ * The conversation an input carries on from: `history`, an earlier conversation's messages, when
+ * the input is an object that has one. A host continuing a closed conversation in a new run puts
+ * it there.
+ */
+export function historyOf(input: JsonValue): readonly Message[] {
+  return Predicate.isObject(input) && input.history !== undefined
+    ? Option.getOrElse(decodeHistory(input.history), () => [])
+    : []
+}
+
+/** The lines an agent starts on: any carried `history`, then the input's own message. */
+export function inputToLines(input: JsonValue): Message[] {
+  const line = inputToLine(input)
+
+  return line === null ? [...historyOf(input)] : [...historyOf(input), line]
+}
+
+export function inputToLine(input: JsonValue): Message | null {
+  if (input === null) {
+    return null
+  }
+
+  if (Predicate.isString(input)) {
+    return { role: 'user', content: input }
+  }
+
+  if (Predicate.isObject(input)) {
+    // Input shaped `{ text, attachments }` starts the agent on a message with files.
+    const attachments = attachmentsFrom(input.attachments)
+
+    for (const key of ['text', 'task', 'topic', 'prompt'] as const) {
+      const content = input[key]
+
+      if (Predicate.isString(content)) {
+        return userLine(content, attachments)
+      }
+    }
+  }
+
+  return { role: 'user', content: JSON.stringify(input) }
 }

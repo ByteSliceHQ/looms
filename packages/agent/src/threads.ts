@@ -2,51 +2,45 @@ import { Predicate } from 'effect'
 
 import {
   cancel,
+  cancelRun,
+  complete,
   createWaitId,
   DEFAULT_DEFINITION_VERSION,
   emit,
   invoke,
   isJsonObject,
   isWithdrawnError,
+  launch,
   parseEffectId,
   spawn,
   wait,
   waitOutcome,
   type EventEnvelope,
+  type JsonObject,
   type JsonValue,
   type RuntimeEffect,
+  type WaitOutcome,
 } from '@looms/core'
 
 import { STRUCTURED_OUTPUT_TOOL_NAME } from './definitions'
-import { callLlmEffect, executeToolEffect } from './effects'
+import { AGENT_DEPTH_ATTRIBUTE, callLlmEffect, executeToolEffect } from './effects'
 import { agentModule } from './scope'
 import { closeOpenToolCalls, insertToolResult } from './transcript'
-import { attachmentsField, attachmentsFrom, userLine } from './types'
+import { attachmentsField, inputToLines } from './types'
 import type { AgentState, Message, ToolCall } from './types'
 
-function inputToLine(input: JsonValue): Message | null {
-  if (input === null) {
-    return null
-  }
+const IDLE_TAG = 'agent-idle'
 
-  if (Predicate.isString(input)) {
-    return { role: 'user', content: input }
-  }
-
-  if (Predicate.isObject(input)) {
-    // Input shaped `{ text, attachments }` starts the agent on a message with files.
-    const attachments = attachmentsFrom(input.attachments)
-
-    for (const key of ['text', 'task', 'topic', 'prompt'] as const) {
-      const content = input[key]
-
-      if (Predicate.isString(content)) {
-        return userLine(content, attachments)
-      }
-    }
-  }
-
-  return { role: 'user', content: JSON.stringify(input) }
+/** Nothing in flight and no message waiting for a reply: a conversation that could close. */
+function isIdle(state: AgentState): boolean {
+  return (
+    !state.needsLlmCall &&
+    state.executingToolCalls.length === 0 &&
+    state.pendingSpawns.length === 0 &&
+    state.pendingEffects.length === 0 &&
+    state.pendingEmits.length === 0 &&
+    (state.awaitingReply ?? []).length === 0
+  )
 }
 
 function attachToolCall(lines: readonly Message[], toolCall: ToolCall): Message[] {
@@ -63,6 +57,43 @@ function attachToolCall(lines: readonly Message[], toolCall: ToolCall): Message[
 /** Schedule another LLM turn only when no tool calls are still open. */
 function wakeIfIdle(state: Pick<AgentState, 'pendingToolCalls'>): boolean {
   return state.pendingToolCalls.length === 0
+}
+
+/** The tag of the launch a tool call's run starts under: this, then the call's id. */
+const LAUNCH_TAG = 'launch_'
+
+/** `ids` plus `id`, when there is one and it is not already there. */
+function awaiting(ids: readonly string[] | undefined, id: string | undefined): string[] {
+  const held = ids ?? []
+
+  return id === undefined || held.includes(id) ? [...held] : [...held, id]
+}
+
+/**
+ * The tool result a satisfied wait carries. A child run settles with `runtime.child.settled`,
+ * whose status says whether its output is a result; any other wait reads as `waitOutcome` reads it.
+ */
+function waitResult(satisfied: JsonValue | undefined, tag: JsonValue): WaitOutcome {
+  if (
+    Predicate.isObject(satisfied) &&
+    satisfied.type === 'runtime.child.settled' &&
+    Predicate.isObject(satisfied.payload)
+  ) {
+    const payload = satisfied.payload
+
+    if (payload.status === 'completed') {
+      return { result: payload.output ?? null, error: null }
+    }
+
+    const status = Predicate.isString(payload.status) ? payload.status : 'ended'
+
+    return {
+      result: null,
+      error: Predicate.isString(payload.error) ? payload.error : `The run ${status}.`,
+    }
+  }
+
+  return waitOutcome(satisfied, tag)
 }
 
 /** Drop the turn in progress: answer its open tool calls and cancel the children they started. */
@@ -82,7 +113,15 @@ function abandonTurn(state: AgentState): AgentState {
     midCallMessages: [],
     abandonedChildThreadIds: [
       ...(state.abandonedChildThreadIds ?? []),
-      ...state.pendingSpawns.map((item) => item.childThreadId),
+      ...state.pendingSpawns.flatMap((item) =>
+        item.childRunId === undefined ? [item.childThreadId] : [],
+      ),
+    ],
+    abandonedChildRunIds: [
+      ...(state.abandonedChildRunIds ?? []),
+      ...state.pendingSpawns.flatMap((item) =>
+        item.childRunId === undefined ? [] : [item.childRunId],
+      ),
     ],
   }
 }
@@ -123,8 +162,14 @@ export const agentThread = agentModule.thread<AgentState>({
 
         // SAFETY: event payload input is JSON
         const input = payload.input !== undefined ? payload.input : state.input
-        const line = inputToLine(input)
-        const lines = line ? [line] : state.lines
+        const started = inputToLines(input)
+        const lines = started.length > 0 ? started : state.lines
+
+        // A conversation started on a message the caller named awaits the reply to it.
+        const messageId =
+          Predicate.isObject(input) && Predicate.isString(input.messageId)
+            ? input.messageId
+            : undefined
 
         return {
           ...state,
@@ -133,6 +178,7 @@ export const agentThread = agentModule.thread<AgentState>({
           input,
           lines,
           needsLlmCall: true,
+          awaitingReply: awaiting(state.awaitingReply, messageId),
         }
       }
 
@@ -161,6 +207,7 @@ export const agentThread = agentModule.thread<AgentState>({
             : state.turnsBeforeMessage,
           pendingSteer: null,
           abandonedChildThreadIds: [],
+          abandonedChildRunIds: [],
         }
       }
 
@@ -178,14 +225,30 @@ export const agentThread = agentModule.thread<AgentState>({
         const message = event.payload.message
         return {
           ...state,
+          closesAt: undefined,
           lines: [...state.lines, message],
           needsLlmCall: wakeIfIdle(state),
           turnsBeforeMessage: state.turn,
+          awaitingReply: awaiting(state.awaitingReply, event.payload.messageId),
+        }
+      }
+
+      case 'agent.reply': {
+        const answered = event.payload.answered
+
+        return {
+          ...state,
+          closesAt: event.payload.closesAt,
+          awaitingReply: (state.awaitingReply ?? []).filter((id) => !answered.includes(id)),
         }
       }
 
       case 'agent.message': {
-        return { ...state, lines: [...state.lines, event.payload.message] }
+        return {
+          ...state,
+          lines: [...state.lines, event.payload.message],
+          lastInputTokens: event.payload.usage?.input ?? state.lastInputTokens,
+        }
       }
 
       case 'agent.tool_call.requested': {
@@ -251,6 +314,8 @@ export const agentThread = agentModule.thread<AgentState>({
             ? [...state.consumedSteerMessageIds, messageId]
             : state.consumedSteerMessageIds
 
+        const awaitingReply = awaiting(state.awaitingReply, messageId)
+
         if (interrupt) {
           const abandoned = abandonTurn(state)
 
@@ -261,6 +326,7 @@ export const agentThread = agentModule.thread<AgentState>({
             needsLlmCall: true,
             consumedSteerMessageIds,
             turnsBeforeMessage: state.turn,
+            awaitingReply,
           }
         }
 
@@ -274,6 +340,7 @@ export const agentThread = agentModule.thread<AgentState>({
           needsLlmCall: wakeIfIdle(state),
           consumedSteerMessageIds,
           turnsBeforeMessage: state.turn,
+          awaitingReply,
         }
       }
 
@@ -293,15 +360,51 @@ export const agentThread = agentModule.thread<AgentState>({
           // has something new to answer.
           lines: midCallMessages.length > 0 ? [...baseLines, ...midCallMessages] : baseLines,
           alreadyCompactedTurns,
+          // The size before compaction says nothing about the conversation now.
+          lastInputTokens: undefined,
         }
       }
 
-      case 'agent.turn.stopped':
-        return abandonTurn(state)
+      case 'agent.turn.stopped': {
+        const abandoned = abandonTurn(state)
+        const answered = state.awaitingReply ?? []
+
+        if (answered.length === 0) {
+          return abandoned
+        }
+
+        const replyTo = answered.at(-1)
+
+        const payload: JsonObject =
+          replyTo === undefined
+            ? { turn: state.turn, status: 'stopped', text: '', answered }
+            : { turn: state.turn, status: 'stopped', text: '', answered, replyTo }
+
+        // The messages the stopped turn was answering get their reply now, saying it stopped.
+        return {
+          ...abandoned,
+          pendingEmits: [
+            {
+              id: `reply_stopped_${state.turn}`,
+              event: { type: 'agent.reply', payload, threadId: ctx.threadId },
+            },
+          ],
+        }
+      }
 
       case 'agent.spawn.requested': {
-        const { childThreadId, kind, definitionName, definitionVersion, toolCallId, input, depth } =
-          event.payload
+        const {
+          childThreadId,
+          kind,
+          definitionName,
+          definitionVersion,
+          toolCallId,
+          input,
+          depth,
+          childRunId,
+        } = event.payload
+
+        const toolName = state.executingToolCalls.find((item) => item.id === toolCallId)?.name
 
         return {
           ...state,
@@ -317,6 +420,8 @@ export const agentThread = agentModule.thread<AgentState>({
               // SAFETY: schema-decoded input is JSON
               input: input ?? null,
               depth: depth ?? state.depth + 1,
+              childRunId: event.payload.execution === 'run' ? childRunId : undefined,
+              toolName,
             },
           ],
         }
@@ -383,6 +488,38 @@ export const agentThread = agentModule.thread<AgentState>({
         const tag = parsed?.tag
         const causingKey = parsed?.causingSeq !== undefined ? String(parsed.causingSeq) : ''
 
+        // A run a tool launched could not start: that call's result is the reason.
+        const launched =
+          tag !== undefined && tag.startsWith(LAUNCH_TAG)
+            ? state.pendingSpawns.find((item) => item.toolCallId === tag.slice(LAUNCH_TAG.length))
+            : undefined
+
+        if (launched !== undefined) {
+          return {
+            ...state,
+            pendingSpawns: state.pendingSpawns.filter(
+              (item) => item.toolCallId !== launched.toolCallId,
+            ),
+            pendingEmits: [
+              ...state.pendingEmits.filter((item) => item.id !== `res_${launched.toolCallId}`),
+              {
+                id: `res_${launched.toolCallId}`,
+                event: {
+                  type: 'agent.tool.result',
+                  payload: {
+                    turn: state.turn,
+                    toolCallId: launched.toolCallId,
+                    name: launched.toolName ?? launched.definitionName,
+                    result: null,
+                    error,
+                  },
+                  threadId: ctx.threadId,
+                },
+              },
+            ],
+          }
+        }
+
         const pending =
           (tag ? state.pendingEffectTools?.[tag] : undefined) ??
           (causingKey ? state.pendingEffectTools?.[causingKey] : undefined) ??
@@ -445,6 +582,13 @@ export const agentThread = agentModule.thread<AgentState>({
           return state
         }
 
+        // A timer set by an earlier reply is stale once a message has come in since.
+        if (tag.kind === IDLE_TAG) {
+          return tag.deadlineAt === state.closesAt && isIdle(state)
+            ? { ...state, closing: true }
+            : state
+        }
+
         const toolCallId = Predicate.isString(tag.toolCallId) ? tag.toolCallId : undefined
 
         if (!toolCallId) {
@@ -453,7 +597,7 @@ export const agentThread = agentModule.thread<AgentState>({
 
         const threadId = ctx.threadId
         const name = Predicate.isString(tag.name) ? tag.name : 'child'
-        const { result, error } = waitOutcome(event.payload.event, tag)
+        const { result, error } = waitResult(event.payload.event, tag)
 
         return {
           ...state,
@@ -486,6 +630,10 @@ export const agentThread = agentModule.thread<AgentState>({
   effects(state, ctx) {
     const effects: RuntimeEffect[] = []
 
+    if (state.closing === true) {
+      return [complete({ closed: 'idle' })]
+    }
+
     if (state.needsLlmCall) {
       effects.push(
         invoke(
@@ -499,7 +647,9 @@ export const agentThread = agentModule.thread<AgentState>({
             input: state.input,
             structuredOutput: state.structuredOutput,
             alreadyCompacted: (state.alreadyCompactedTurns ?? []).includes(state.turn + 1),
+            lastInputTokens: state.lastInputTokens,
             consumedSteerMessageIds: state.consumedSteerMessageIds,
+            awaitingReply: state.awaitingReply ?? [],
           },
           `llm_turn_${state.turn + 1}`,
         ),
@@ -525,6 +675,36 @@ export const agentThread = agentModule.thread<AgentState>({
 
     for (const spawnReq of state.pendingSpawns) {
       const waitId = createWaitId(ctx.threadId, `spawn_${spawnReq.childThreadId}`)
+
+      const tag = {
+        toolCallId: spawnReq.toolCallId,
+        name: spawnReq.toolName ?? spawnReq.definitionName,
+      }
+
+      // A run of its own: launched under its derived id, with the chain's depth in its
+      // attributes, and answered by `runtime.child.settled` when it ends.
+      if (spawnReq.childRunId !== undefined) {
+        effects.push(
+          launch({
+            runId: spawnReq.childRunId,
+            kind: spawnReq.kind,
+            definitionName: spawnReq.definitionName,
+            definitionVersion: spawnReq.definitionVersion,
+            input: spawnReq.input,
+            attributes: {
+              [AGENT_DEPTH_ATTRIBUTE]: String(spawnReq.depth ?? state.depth + 1),
+            },
+            tag: `${LAUNCH_TAG}${spawnReq.toolCallId}`,
+          }),
+          wait({
+            waitId,
+            on: { type: 'runtime.child.settled', match: { runId: spawnReq.childRunId } },
+            tag,
+          }),
+        )
+
+        continue
+      }
 
       effects.push(
         spawn({
@@ -556,7 +736,7 @@ export const agentThread = agentModule.thread<AgentState>({
             type: ['runtime.thread.completed', 'runtime.thread.failed'],
             match: { threadId: spawnReq.childThreadId },
           },
-          tag: { toolCallId: spawnReq.toolCallId, name: spawnReq.definitionName },
+          tag,
         }),
       )
     }
@@ -588,6 +768,20 @@ export const agentThread = agentModule.thread<AgentState>({
       effects.push(cancel(childThreadId))
     }
 
+    for (const childRunId of state.abandonedChildRunIds ?? []) {
+      effects.push(cancelRun(childRunId, `cancel_${childRunId}`))
+    }
+
+    if (state.closesAt !== undefined && isIdle(state)) {
+      effects.push(
+        wait({
+          waitId: createWaitId(ctx.threadId, `idle_${state.closesAt}`),
+          on: { timerAt: state.closesAt },
+          tag: { kind: IDLE_TAG, deadlineAt: state.closesAt },
+        }),
+      )
+    }
+
     return effects
   },
 })
@@ -611,7 +805,7 @@ export function satisfiedToToolResult(event: EventEnvelope): RuntimeEffect | nul
 
   const threadId = event.threadId ?? null
   const name = Predicate.isString(tag.name) ? tag.name : 'child'
-  const { result, error } = waitOutcome(event.payload.event, tag)
+  const { result, error } = waitResult(event.payload.event, tag)
 
   return emit({
     type: 'agent.tool.result',

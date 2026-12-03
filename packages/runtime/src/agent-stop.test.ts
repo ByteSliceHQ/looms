@@ -80,6 +80,7 @@ describe('stopping an agent turn', () => {
     expect(calls).toEqual(['slow', 'again'])
 
     expect((await looms.project(runId!, conversation)).lines.map((line) => line.content)).toEqual([
+      'slow',
       'again',
       're: again',
     ])
@@ -190,6 +191,7 @@ describe('stopping an agent turn', () => {
     ])
 
     expect((await looms.project(runId!, conversation)).lines.map((line) => line.role)).toEqual([
+      'user',
       'assistant',
       'tool',
       'user',

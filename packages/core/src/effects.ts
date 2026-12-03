@@ -71,6 +71,8 @@ export type LaunchEffect = {
   definitionVersion: string
   input: JsonValue
   close: 'terminate' | 'wait'
+  /** Attributes the child run carries over the launching run's, which it otherwise inherits. */
+  attributes?: { [key: string]: string }
   tag?: string
 }
 
@@ -166,6 +168,7 @@ export const RuntimeEffectSchema = Schema.Union([
     close: Schema.Union([Schema.Literal('terminate'), Schema.Literal('wait')]).pipe(
       Schema.withDecodingDefaultKey(Effect.succeed('terminate' as const)),
     ),
+    attributes: Schema.optional(Schema.Record(Schema.String, Schema.String)),
     tag: Schema.optional(Schema.String),
   }),
   Schema.Struct({
@@ -645,6 +648,8 @@ export function launch(args: {
   definitionVersion?: string
   input: JsonValue
   close?: 'terminate' | 'wait'
+  /** Attributes the child run carries over the launching run's. */
+  attributes?: { readonly [key: string]: string }
   tag?: string
 }): LaunchEffect {
   const effect: LaunchEffect = {
@@ -655,6 +660,10 @@ export function launch(args: {
     definitionVersion: args.definitionVersion ?? DEFAULT_DEFINITION_VERSION,
     input: args.input,
     close: args.close ?? 'terminate',
+  }
+
+  if (args.attributes !== undefined) {
+    effect.attributes = { ...args.attributes }
   }
 
   if (args.tag !== undefined) {

@@ -1,5 +1,5 @@
 import type { StandardSchemaV1 } from '@standard-schema/spec'
-import type { Schema } from 'effect'
+import { Predicate, type Schema } from 'effect'
 
 import {
   DEFAULT_DEFINITION_VERSION,
@@ -12,7 +12,7 @@ import {
 } from '@looms/core'
 
 import type { StopWhen } from './stop-when'
-import type { Message, ToolCall } from './types'
+import type { Message, TokenUsage, ToolCall } from './types'
 
 export const TEAM_MEMBER_MAX_DEPTH = 3 as const
 
@@ -23,6 +23,11 @@ export interface AgentCompactionContext {
   readonly turn: number
   readonly messages: readonly Message[]
   readonly reason: 'overflow' | 'manual' | 'threshold'
+  /**
+   * Asks the agent's own model to summarize `messages` for the assistant that carries the
+   * conversation on, with no tools. Rejects when the model cannot answer.
+   */
+  readonly summarize: (messages: readonly Message[]) => Promise<string>
 }
 
 export interface AgentCompactedResult {
@@ -34,31 +39,128 @@ export type AgentCompactor = (
   ctx: AgentCompactionContext,
 ) => Promise<AgentCompactedResult> | AgentCompactedResult
 
-const COMPACTION_RECENT_MESSAGES = 4
+/** Compact before a model call once the previous call's input reached this many tokens. */
+export interface AgentCompactAt {
+  readonly inputTokens: number
+}
+
+const COMPACTION_RECENT_MESSAGES = 6
+
+/** The longest a single message may be in the transcript the summarizing call reads. */
+const COMPACTION_LINE_LIMIT = 2_000
+
+/** What the summarizing call is told. */
+export const COMPACTION_SUMMARY_INSTRUCTIONS = [
+  'You summarize a conversation between a user and an assistant so the assistant can carry it on without the full transcript.',
+  'Keep what the user asked for and still wants, decisions made, facts the conversation established (names, ids, numbers, dates), what tools returned that still matters, and what was about to happen next.',
+  'Leave out pleasantries and anything settled that no longer matters. Write short plain sentences or bullets, in the third person.',
+].join(' ')
 
 /**
- * Keeps the first message (the task) and the most recent messages, replacing the rest with a
- * note. The recent window never starts on a tool result, so every kept result still follows
- * the assistant message that requested it.
+ * How a conversation splits for compaction. `head` is kept as it is: the first message (the task)
+ * and, when it is older than the recent window, the latest user message, which is what the agent
+ * is answering. `dropped` is summarized. `tail` is the recent window, kept as it is; it never
+ * starts on a tool result, so every kept result follows the assistant message that asked for it.
+ * Undefined when too little would be dropped to be worth a summary.
  */
-export function defaultAgentCompactor(ctx: AgentCompactionContext): AgentCompactedResult {
-  let start = ctx.messages.length - COMPACTION_RECENT_MESSAGES
+export interface CompactionPlan {
+  readonly head: readonly Message[]
+  readonly dropped: readonly Message[]
+  readonly tail: readonly Message[]
+}
 
-  while (start > 1 && ctx.messages[start]?.role === 'tool') {
+export function planCompaction(
+  messages: readonly Message[],
+  keepRecent: number = COMPACTION_RECENT_MESSAGES,
+): CompactionPlan | undefined {
+  let start = messages.length - keepRecent
+
+  while (start > 1 && messages[start]?.role === 'tool') {
     start -= 1
   }
 
-  if (start <= 1) {
+  const first = messages[0]
+
+  if (start <= 1 || first === undefined) {
+    return undefined
+  }
+
+  const latestUser = messages.findLastIndex((message) => message.role === 'user')
+  const keepsLatestUser = latestUser > 0 && latestUser < start
+  const asked = messages[latestUser]
+
+  const dropped = messages
+    .slice(1, start)
+    .filter((_message, index) => !keepsLatestUser || index + 1 !== latestUser)
+
+  if (dropped.length < 2) {
+    return undefined
+  }
+
+  return {
+    head: keepsLatestUser && asked !== undefined ? [first, asked] : [first],
+    dropped,
+    tail: messages.slice(start),
+  }
+}
+
+function clipped(text: string): string {
+  return text.length <= COMPACTION_LINE_LIMIT ? text : `${text.slice(0, COMPACTION_LINE_LIMIT)} […]`
+}
+
+/** The messages as a plain transcript for the summarizing call, each clipped to a bounded length. */
+export function compactionTranscript(messages: readonly Message[]): string {
+  return messages
+    .map((message) => {
+      switch (message.role) {
+        case 'user':
+          return `User: ${clipped(message.content)}`
+
+        case 'assistant': {
+          const calls = (message.toolCalls ?? []).map(
+            (call) => `${call.name}(${clipped(JSON.stringify(call.arguments))})`,
+          )
+
+          return calls.length === 0
+            ? `Assistant: ${clipped(message.content)}`
+            : `Assistant: ${clipped(message.content)} [called ${calls.join(', ')}]`
+        }
+
+        case 'tool':
+          return `Result of ${message.name ?? 'a tool'}: ${clipped(message.content)}`
+
+        default:
+          // A system line is a summary an earlier compaction wrote.
+          return `Earlier summary: ${clipped(message.content)}`
+      }
+    })
+    .join('\n\n')
+}
+
+/**
+ * Keeps the task, the request being answered and the most recent messages as they are, and
+ * replaces the rest with a summary the agent's model writes. When the model cannot write one,
+ * a note says how much was left out, so the turn still goes ahead.
+ */
+export async function defaultAgentCompactor(
+  ctx: AgentCompactionContext,
+): Promise<AgentCompactedResult> {
+  const plan = planCompaction(ctx.messages)
+
+  if (plan === undefined) {
     return { messages: [...ctx.messages] }
   }
 
-  const summary = `[${start - 1} earlier messages compacted for context window]`
-  const summaryMessage: Message = { role: 'system', content: summary }
+  const summary = await ctx
+    .summarize(plan.dropped)
+    .catch(() => `${plan.dropped.length} earlier messages were left out to fit the context window.`)
 
-  return {
-    messages: [...ctx.messages.slice(0, 1), summaryMessage, ...ctx.messages.slice(start)],
-    summary,
+  const summaryMessage: Message = {
+    role: 'system',
+    content: `Summary of the conversation so far:\n${summary}`,
   }
+
+  return { messages: [...plan.head, summaryMessage, ...plan.tail], summary }
 }
 
 const CONTEXT_OVERFLOW_MARKERS = [
@@ -98,9 +200,36 @@ export interface AgentRunContext {
   readonly secrets: SecretContext
 }
 
+/** What a running tool may report before its result, shown live as `agent.tool.progress`. */
+export interface ToolProgress {
+  readonly message?: string
+  readonly data?: JsonValue
+}
+
 export interface ToolContext extends AgentRunContext {
   readonly turn: number
   readonly signal?: AbortSignal
+  /** The model's id for this call. Stable across attempts, so it can key an idempotent write. */
+  readonly toolCallId: string
+  /** The effect running this call. A lost attempt runs again under the same id. */
+  readonly effectId: string
+  /** The id format the host was configured with. */
+  readonly ids: LoomsIds
+  /** Reports progress live. It is ephemeral: it reaches subscribers and is not folded. */
+  progress(update: ToolProgress): Promise<void>
+}
+
+/** What an effects tool sees when it builds its effects and its wait. */
+export interface EffectsToolContext extends AgentRunContext {
+  readonly turn: number
+  readonly toolCallId: string
+  readonly ids: LoomsIds
+}
+
+/** The event an effects tool waits on; the event that satisfies it is the tool's result. */
+export interface EffectsToolWait {
+  readonly type: string | readonly string[]
+  readonly match?: JsonValue
 }
 
 export interface FunctionTool<
@@ -115,6 +244,14 @@ export interface FunctionTool<
   handler(input: TInput, ctx: ToolContext): Promise<TOutput> | TOutput
 }
 
+/**
+ * Where a child a tool starts runs. `thread` (the default) is a thread of the agent's run, in the
+ * same log. `run` is a run of its own, launched under an id derived from this run and the tool
+ * call, so a call delivered again finds the run it already started. The child's output is the
+ * tool's result either way.
+ */
+export type ChildExecution = 'thread' | 'run'
+
 export interface ThreadTool {
   readonly kind: 'thread'
   readonly name: string
@@ -124,6 +261,7 @@ export interface ThreadTool {
   readonly childName: string
   readonly childVersion: string
   readonly child: { kind: string; name: string; version?: string }
+  readonly execution?: ChildExecution
   mapInput?(input: JsonValue): JsonValue
 }
 
@@ -132,8 +270,12 @@ export interface EffectsTool {
   readonly name: string
   readonly description: string
   readonly input?: SchemaInput
-  effects(input: JsonValue): RuntimeEffect[]
-  waitOn?: { type: string | readonly string[]; match?: JsonValue }
+  effects(input: JsonValue, ctx: EffectsToolContext): RuntimeEffect[]
+  /**
+   * The event that answers the call. Without one, the tool has a result only when one of its
+   * effects fails, so give one unless the effects themselves end the agent's wait.
+   */
+  waitOn?: EffectsToolWait | ((ctx: EffectsToolContext) => EffectsToolWait)
 }
 
 export type ToolLike = FunctionTool | ThreadTool | EffectsTool
@@ -144,10 +286,37 @@ export type AgentToolEntry =
       kind: string
       name: string
       version?: string
-      instructions?: string
+      instructions?: AgentInstructions
       description?: string
       input?: SchemaInput
     }
+
+/** What dynamic instructions see. They are evaluated before every model turn. */
+export interface AgentInstructionsContext<TInput = JsonValue> extends AgentRunContext {
+  readonly turn: number
+  readonly input: TInput
+}
+
+/**
+ * The system prompt: a fixed string, or one built from the run's input and context before every
+ * turn. Built instructions must give the same text for the same input, run and turn, because a
+ * turn delivered again is built again.
+ */
+export type AgentInstructions<TInput = JsonValue> = string | AgentInstructionsBuilder<TInput>
+
+/**
+ * Declared as a method so an agent typed for its own input is still an `AgentDefinition`, as
+ * `resolveTools` and `runTurn` are.
+ */
+type AgentInstructionsBuilder<TInput> = {
+  build(ctx: AgentInstructionsContext<TInput>): Promise<string> | string
+}['build']
+
+/** Sampling settings passed to the model adapter. An adapter ignores what its provider lacks. */
+export interface AgentModelSettings {
+  readonly temperature?: number
+  readonly maxTokens?: number
+}
 
 export interface AgentTurnContext<TInput = JsonValue> {
   readonly threadId: string
@@ -172,7 +341,7 @@ export interface AgentTurnResult<TOutput extends JsonValue = JsonValue> {
   toolCalls?: ToolCall[]
   done?: boolean
   output?: TOutput
-  usage?: { input: number; output: number }
+  usage?: TokenUsage
 }
 
 export interface AgentDefinition<
@@ -185,7 +354,13 @@ export interface AgentDefinition<
   readonly version: string
   readonly description?: string
   readonly model?: string
-  readonly instructions: string
+  /**
+   * Who serves the model, for an adapter that routes between providers, such as `anthropic` or
+   * `openrouter`. Absent when the agent leaves it to the adapter.
+   */
+  readonly provider?: string
+  readonly instructions: AgentInstructions<TInput>
+  readonly settings?: AgentModelSettings
   readonly input?: StandardSchemaV1<any, TInput> | Schema.ConstraintDecoder<TInput>
   readonly output?: StandardSchemaV1<any, TOutput> | Schema.ConstraintDecoder<TOutput> | SchemaInput
   readonly tools?: ToolLike[]
@@ -196,8 +371,17 @@ export interface AgentDefinition<
   resolveTools?(
     ctx: AgentToolResolutionContext<TInput>,
   ): Promise<readonly AgentToolEntry[]> | readonly AgentToolEntry[]
-  /** Shrinks the conversation after the model reports a context overflow. */
+  /**
+   * Shrinks the conversation, after the model reports a context overflow or once `compactAt` is
+   * reached. Default `defaultAgentCompactor`.
+   */
   readonly compact?: AgentCompactor
+  /**
+   * Compact before a turn once the previous model call's input reached `inputTokens`, instead of
+   * waiting for the model to refuse an overflowing call. Set it well under the model's context
+   * window, so the summarizing call has room too.
+   */
+  readonly compactAt?: AgentCompactAt
   /**
    * Most model turns the agent may take before its thread fails. Default 20. A conversational
    * agent counts from its latest user message, so the limit bounds one reply.
@@ -205,6 +389,18 @@ export interface AgentDefinition<
   readonly maxTurns?: number
   /** Keep the run open after a reply so the next user message starts another turn. */
   readonly conversational?: boolean
+  /**
+   * For a conversational agent: complete the run when this many milliseconds pass after a reply
+   * with no new message. A host that keeps a conversation going past that starts a new run, and
+   * can carry the earlier conversation in its input's `history`. Unset, a conversation stays open
+   * until it is cancelled.
+   */
+  readonly idleTimeoutMs?: number
+  /**
+   * Complete with the reply's text as the thread's output, instead of `{ text }`, when the agent
+   * has no structured output. For a host that uses an agent's answer as a plain string.
+   */
+  readonly outputText?: boolean
   readonly stopWhen?: StopWhen
   runTurn?(
     ctx: AgentTurnContext<TInput>,
@@ -267,10 +463,10 @@ export function normalizeTools(tools: ReadonlyArray<AgentToolEntry> = []): ToolL
     return asThreadTool({
       child: { kind: entry.kind, name: entry.name },
       description:
-        'instructions' in entry && entry.instructions
-          ? entry.instructions
-          : 'description' in entry && entry.description
-            ? entry.description
+        'description' in entry && entry.description
+          ? entry.description
+          : 'instructions' in entry && Predicate.isString(entry.instructions)
+            ? entry.instructions
             : entry.name,
       input: 'input' in entry ? entry.input : undefined,
     })
@@ -308,9 +504,10 @@ export function asThreadTool(def: {
   description?: string
   input?: SchemaInput
   child: { kind: string; name: string; version?: string }
+  execution?: ChildExecution
   mapInput?: (input: JsonValue) => JsonValue
 }): ThreadTool {
-  return {
+  const tool: ThreadTool = {
     kind: 'thread',
     name: def.name ?? def.child.name,
     description: def.description ?? def.child.name,
@@ -321,6 +518,23 @@ export function asThreadTool(def: {
     child: def.child,
     mapInput: def.mapInput,
   }
+
+  return def.execution === undefined ? tool : { ...tool, execution: def.execution }
+}
+
+/**
+ * A tool that launches any definition as a run of its own and answers with its output. The run's
+ * id is derived from the agent's run and the tool call, and the child run records the agent's
+ * run as `launchedBy`.
+ */
+export function asRunTool(def: {
+  name?: string
+  description?: string
+  input?: SchemaInput
+  child: { kind: string; name: string; version?: string }
+  mapInput?: (input: JsonValue) => JsonValue
+}): ThreadTool {
+  return asThreadTool({ ...def, execution: 'run' })
 }
 
 export function asAgentTool(def: {
@@ -331,16 +545,24 @@ export function asAgentTool(def: {
     kind: 'agent'
     name: string
     version?: string
-    instructions?: string
+    description?: string
+    instructions?: AgentInstructions<any>
     input?: SchemaInput
   }
+  execution?: ChildExecution
   mapInput?: (input: JsonValue) => JsonValue
 }): ThreadTool {
+  const instructions = def.agent.instructions
+
   return asThreadTool({
     name: def.name,
-    description: def.description ?? def.agent.instructions,
+    description:
+      def.description ??
+      def.agent.description ??
+      (Predicate.isString(instructions) ? instructions : undefined),
     input: def.input ?? def.agent.input,
     child: { kind: 'agent', name: def.agent.name, version: def.agent.version },
+    execution: def.execution,
     mapInput: def.mapInput,
   })
 }
@@ -379,6 +601,7 @@ export function asWorkflowTool(def: {
     description?: string
     input?: SchemaInput
   }
+  execution?: ChildExecution
   mapInput?: (input: JsonValue) => JsonValue
 }): ThreadTool {
   return asThreadTool({
@@ -386,6 +609,7 @@ export function asWorkflowTool(def: {
     description: def.description ?? def.workflow.description,
     input: def.input ?? def.workflow.input,
     child: { kind: 'workflow', name: def.workflow.name, version: def.workflow.version },
+    execution: def.execution,
     mapInput: def.mapInput,
   })
 }
@@ -394,8 +618,8 @@ export function asEffectsTool(def: {
   name: string
   description: string
   input?: SchemaInput
-  effects: (input: JsonValue) => RuntimeEffect[]
-  waitOn?: { type: string | readonly string[]; match?: JsonValue }
+  effects: (input: JsonValue, ctx: EffectsToolContext) => RuntimeEffect[]
+  waitOn?: EffectsToolWait | ((ctx: EffectsToolContext) => EffectsToolWait)
 }): EffectsTool {
   return {
     kind: 'effects',

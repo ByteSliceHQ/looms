@@ -41,6 +41,10 @@
       "types": "./dist/agent/debugger/index.d.ts",
       "import": "./dist/agent/debugger/index.js"
     },
+    "./agent/react": {
+      "types": "./dist/agent/react/index.d.ts",
+      "import": "./dist/agent/react/index.js"
+    },
     "./ai-vercel": {
       "types": "./dist/ai-vercel/index.d.ts",
       "import": "./dist/ai-vercel/index.js"
