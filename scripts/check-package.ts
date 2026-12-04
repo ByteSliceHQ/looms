@@ -204,6 +204,7 @@ try {
     '@swirls/looms/testing',
     '@swirls/looms/workflow',
     '@swirls/looms/workflow/debugger',
+    '@swirls/looms/workflow/react',
   ]
 
   const staticImports = imports

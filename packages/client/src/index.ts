@@ -1,6 +1,11 @@
 export {
   absoluteHttpBase,
   createLoomsClient,
+  grantProtocols,
+  socketHeartbeat,
+  type SocketHeartbeat,
+  SOCKET_HEARTBEAT_MS,
+  SOCKET_SILENT_CLOSE,
   type LoomsClient,
   type LoomsClientOptions,
   type StartResult,
