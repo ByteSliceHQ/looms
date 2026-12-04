@@ -701,3 +701,105 @@ describe('createLoomsStore refused session', () => {
     store.dispose()
   })
 })
+
+/** What a host answers a request that carries no session. */
+function refusedSession(): Promise<Response> {
+  return Promise.resolve(new Response('Sign in to continue', { status: 401 }))
+}
+
+describe('createLoomsStore refused session', () => {
+  test('stops the reconnect loop when the pull answers 401', async () => {
+    openedSockets.length = 0
+    let pulls = 0
+    let told = 0
+
+    const store = createLoomsStore({
+      storeId: 'run_1',
+      endpoint: 'http://127.0.0.1:9',
+      transport: 'websocket',
+      reconnectDelayMs: 10,
+      webSocket: FakeSocket,
+      fetch: () => {
+        pulls += 1
+        return refusedSession()
+      },
+      onUnauthorized: () => {
+        told += 1
+      },
+    })
+
+    await waitFor(() => openedSockets.length > 0)
+    // A socket the host refused closes at once, the same as a rejected upgrade.
+    openedSockets[0]?.emit('close')
+
+    await waitFor(() => store.status() === 'unauthorized')
+    const pullsAtRefusal = pulls
+    const socketsAtRefusal = openedSockets.length
+    await Bun.sleep(150)
+
+    expect(pulls).toBe(pullsAtRefusal)
+    expect(openedSockets).toHaveLength(socketsAtRefusal)
+    expect(told).toBe(1)
+    store.dispose()
+  })
+
+  test('stops the live stream when it answers 401', async () => {
+    let requests = 0
+    let told = 0
+
+    const store = createLoomsStore({
+      storeId: 'run_1',
+      endpoint: 'http://127.0.0.1:9',
+      reconnectDelayMs: 10,
+      fetch: () => {
+        requests += 1
+        return refusedSession()
+      },
+      onUnauthorized: () => {
+        told += 1
+      },
+    })
+
+    await waitFor(() => store.status() === 'unauthorized')
+    const requestsAtRefusal = requests
+    await Bun.sleep(150)
+
+    expect(requests).toBe(requestsAtRefusal)
+    expect(told).toBe(1)
+    store.dispose()
+  })
+
+  test('follows the run again once a listener comes back after signing in', async () => {
+    openedSockets.length = 0
+    let pulls = 0
+    let told = 0
+
+    const store = createLoomsStore({
+      storeId: 'run_1',
+      endpoint: 'http://127.0.0.1:9',
+      transport: 'websocket',
+      reconnectDelayMs: 10,
+      webSocket: FakeSocket,
+      fetch: () => {
+        pulls += 1
+        return pulls === 1 ? refusedSession() : Promise.resolve(new Response('{}'))
+      },
+      onUnauthorized: () => {
+        told += 1
+      },
+    })
+
+    await waitFor(() => openedSockets.length > 0)
+    openedSockets[0]?.emit('close')
+    await waitFor(() => store.status() === 'unauthorized')
+
+    // A page that mounts after the sign-in subscribes again.
+    const unsubscribe = store.subscribe(() => undefined)
+
+    await waitFor(() => openedSockets.length > 1)
+    expect(store.status()).not.toBe('unauthorized')
+    expect(told).toBe(1)
+    unsubscribe()
+    store.dispose()
+  })
+})
