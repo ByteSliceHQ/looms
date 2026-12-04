@@ -15,7 +15,8 @@ permissions:
 
 jobs:
   release:
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    # npm accepts provenance only from GitHub-hosted runners; Blacksmith counts as self-hosted.
+    runs-on: ubuntu-latest
     environment: npm
     steps:
       - uses: actions/checkout@v4
