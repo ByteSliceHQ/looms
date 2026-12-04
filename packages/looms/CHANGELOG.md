@@ -1,5 +1,33 @@
 # @swirls/looms
 
+## 0.34.0
+
+### Minor Changes
+
+- 344ba8d: Rename the agent session primitive to inbox. An inbox is a durable queue in front of an agent: it admits one message at a time and runs each in a fresh agent thread with no memory of earlier turns, so "session" suggested a continuity it does not have. A conversational agent is still the way to keep one thread across messages.
+
+  **Breaking:** these names change, with no aliases:
+
+  - `defineAgentSession` → `defineInbox`, `AgentSessionDefinition` → `InboxDefinition`.
+  - `createAgentSessionThread` → `createInboxThread`, and the module `agent-session.ts` → `inbox.ts`.
+  - `sendAgentSessionMessage` → `sendInboxMessage`, `agentSessionMessageEvents` → `inboxMessageEvents`, `AgentSessionMessageOptions` → `InboxMessageOptions`.
+  - `agentSessionSnapshot` → `inboxSnapshot`.
+  - Types: `AgentSessionState` → `InboxState`, `AgentSessionMessage` → `InboxMessage`, `AgentSessionActiveTurn` → `InboxActiveTurn`, `AgentSessionClosure` → `InboxClosure`, `AgentSessionTurnStatus` → `InboxTurnStatus`, `AgentSessionSnapshot` → `InboxSnapshot`.
+  - Schemas: `AgentSessionDeliverySchema` → `InboxDeliverySchema`, and `AgentSession{MessageSubmitted,SteerDelivered,TurnStarted,TurnClosed,CancelRequested}PayloadSchema` → `Inbox…PayloadSchema`.
+  - The thread and definition kind `'agent-session'` → `'inbox'`.
+  - Events `agent.session.message.submitted`, `agent.session.steer.delivered`, `agent.session.turn.started`, `agent.session.turn.closed` and `agent.session.cancel.requested` → `agent.inbox.*`.
+  - Wait tags `agent-session-turn`, `agent-session-mailbox` and `agent-session-idle` → `inbox-turn`, `inbox-mailbox` and `inbox-idle`; the message idempotency key prefix `agent-session-message:` → `inbox-message:`.
+
+  `submitAgentMessage` and `cancelAgentTurn` keep their names. Runs stored under the old kind and event types are not read as inboxes.
+
+- 31c50cf: Live subscriptions hold up on WebSockets, and a workflow run has a live view.
+
+  - **Heartbeat.** `createLoomsStore` and `subscribeEvents` ping an open WebSocket every 30 seconds (`heartbeatMs`, `0` turns it off). The Durable Object already answers `ping` with `pong`. A socket that hears nothing for two intervals is closed with code 4001 and reopened from the last sequence it delivered, so a connection that died without closing is noticed. `socketHeartbeat` is exported for hosts that open their own sockets.
+  - **Grants on sockets.** A read grant now rides as the WebSocket's subprotocol, which the Durable Object's `grantAuth` already accepts and echoes, instead of the `grant` query parameter, so it stays out of URLs and logs. SSE and HTTP reads still send `grant`. `subscribeEvents` takes `grant` per subscription as a string or a function, sync or async, asked again on every connection so a short-lived grant can be renewed.
+  - **Workflow run view.** `workflowRunFold()` (from `@swirls/looms/workflow`) is a live fold over a workflow run: its input, each node as it starts and ends with its result, error, branch, skip cause, attempts and timing, the run a node launched, and how the run ended. `foldWorkflowRun(events)` folds a list for servers and tests, and `useWorkflowRun(store)` from the new `@swirls/looms/workflow/react` reads it from a run store.
+
+  **Breaking:** a WebSocket subscription with a grant no longer sends `grant` in its URL. A host that authorizes sockets by reading the query parameter itself, rather than through `grantAuth`, must read `Sec-WebSocket-Protocol` too. `SubscriptionSocketConstructor` now takes `(url, protocols?)`.
+
 ## 0.33.0
 
 ### Minor Changes
