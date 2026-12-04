@@ -345,13 +345,15 @@ describe('createLoomsClient', () => {
     class FakeSocket {
       static latest: FakeSocket | undefined
       readonly url: string
+      readonly protocols: string | string[] | undefined
       private readonly listeners = new Map<
         string,
         Array<(event: { readonly data?: unknown }) => void>
       >()
 
-      constructor(url: string) {
+      constructor(url: string, protocols?: string | string[]) {
         this.url = url
+        this.protocols = protocols
         FakeSocket.latest = this
       }
 
@@ -382,8 +384,16 @@ describe('createLoomsClient', () => {
       { transport: 'websocket', webSocket: FakeSocket, reconnectDelayMs: 60_000 },
     )
 
+    const opened = Date.now()
+
+    while (FakeSocket.latest === undefined && Date.now() - opened < 2_000) {
+      await Bun.sleep(5)
+    }
+
     const socket = FakeSocket.latest
-    expect(socket?.url).toBe('ws://looms.test/runs/run_1/events?fromSeq=1&grant=v1.abc.def')
+    // The grant rides as the subprotocol, kept out of the URL.
+    expect(socket?.url).toBe('ws://looms.test/runs/run_1/events?fromSeq=1')
+    expect(socket?.protocols).toEqual(['v1.abc.def'])
     socket?.emit('message', JSON.stringify({ type: 'hello', head: 1, tail: 1 }))
 
     socket?.emit(
@@ -417,6 +427,109 @@ describe('createLoomsClient', () => {
 
     expect(received).toEqual([1])
     stop()
+  })
+
+  test('subscribeEvents asks a grant function again on every connection', async () => {
+    const sockets: { readonly protocols: string | string[] | undefined; close: () => void }[] = []
+    let issued = 0
+
+    class GrantSocket {
+      readonly protocols: string | string[] | undefined
+      private onClose: (() => void) | undefined
+
+      constructor(_url: string, protocols?: string | string[]) {
+        this.protocols = protocols
+        sockets.push(this)
+      }
+
+      addEventListener(type: string, listener: () => void): void {
+        if (type === 'close') {
+          this.onClose = listener
+        }
+      }
+
+      close(): void {
+        this.onClose?.()
+      }
+    }
+
+    const client = createLoomsClient({ baseUrl: 'http://looms.test' })
+
+    const stop = client.subscribeEvents('run_1', () => undefined, {
+      transport: 'websocket',
+      webSocket: GrantSocket,
+      reconnectDelayMs: 5,
+      heartbeatMs: 0,
+      grant: async () => {
+        issued += 1
+        return `v1.grant${issued}.sig`
+      },
+    })
+
+    const start = Date.now()
+
+    while (sockets.length === 0 && Date.now() - start < 2_000) {
+      await Bun.sleep(5)
+    }
+
+    sockets[0]?.close()
+
+    while (sockets.length < 2 && Date.now() - start < 2_000) {
+      await Bun.sleep(5)
+    }
+
+    stop()
+    expect(sockets[0]?.protocols).toEqual(['v1.grant1.sig'])
+    expect(sockets[1]?.protocols).toEqual(['v1.grant2.sig'])
+  })
+
+  test('a subscription socket that hears nothing past its heartbeat is closed and reopened', async () => {
+    const sockets: { sent: string[]; closedWith: number | undefined }[] = []
+
+    class SilentSocket {
+      sent: string[] = []
+      closedWith: number | undefined
+      private onClose: (() => void) | undefined
+
+      constructor() {
+        sockets.push(this)
+      }
+
+      addEventListener(type: string, listener: () => void): void {
+        if (type === 'close') {
+          this.onClose = listener
+        }
+      }
+
+      send(data: string): void {
+        this.sent.push(data)
+      }
+
+      close(code?: number): void {
+        this.closedWith ??= code
+        this.onClose?.()
+      }
+    }
+
+    const client = createLoomsClient({ baseUrl: 'http://looms.test' })
+
+    const stop = client.subscribeEvents('run_1', () => undefined, {
+      transport: 'websocket',
+      webSocket: SilentSocket,
+      reconnectDelayMs: 5,
+      heartbeatMs: 20,
+    })
+
+    const start = Date.now()
+
+    while (sockets.length < 2 && Date.now() - start < 2_000) {
+      await Bun.sleep(5)
+    }
+
+    stop()
+    expect(sockets[0]?.sent[0]).toBe('ping')
+    expect(sockets[0]?.closedWith).toBe(4_001)
+    expect(sockets.length).toBeGreaterThanOrEqual(2)
   })
 
   test('stream yields live deltas then the completed run events', async () => {

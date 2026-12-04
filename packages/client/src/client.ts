@@ -272,9 +272,11 @@ export function createLoomsClient<const Fields extends RunAttributeFields = RunA
             headers.set('last-event-id', String(cursor))
           }
 
+          const grant = yield* currentGrant(settings)
+
           const res = yield* Effect.tryPromise({
             try: (signal) =>
-              fetchImpl(`${baseUrl}${eventsQuery(runId, fromSeq, settings)}`, {
+              fetchImpl(`${baseUrl}${eventsQuery(runId, fromSeq, settings, grant)}`, {
                 headers,
                 signal,
               }),
@@ -554,17 +556,84 @@ export interface SubscribeEventsOptions {
   readonly threadId?: string
   readonly includeEphemeral?: boolean
   readonly webSocket?: SubscriptionSocketConstructor
+  /**
+   * A read grant for the run, or what gives the current one, in place of the client's `grant`.
+   * Asked again on every connection, so a short-lived grant can be renewed. A WebSocket carries it
+   * as its subprotocol, kept out of URLs and logs; SSE carries it as `grant`.
+   */
+  readonly grant?: string | (() => string | undefined | Promise<string | undefined>)
+  /** How often an open WebSocket is pinged; one silent for two of these is reconnected. `0` turns it off. */
+  readonly heartbeatMs?: number
 }
 
 export interface SubscriptionSocket {
   addEventListener(type: string, listener: (event: { readonly data?: unknown }) => void): void
   close(code?: number, reason?: string): void
-  /** Writes a frame. The store sends `ping` on an idle socket, which the host answers with `pong`. */
+  /** Sends a text frame. The heartbeat uses it; a socket without it is not pinged. */
   send?(data: string): void
 }
 
 export interface SubscriptionSocketConstructor {
-  new (url: string): SubscriptionSocket
+  new (url: string, protocols?: string | string[]): SubscriptionSocket
+}
+
+/** How often an open subscription socket is pinged. The Durable Object answers `ping` with `pong`. */
+export const SOCKET_HEARTBEAT_MS = 30_000
+
+/** The close code for a socket that went silent past its heartbeat. */
+export const SOCKET_SILENT_CLOSE = 4_001
+
+/**
+ * Keeps a subscription socket honest: sends `ping` every `intervalMs` and closes the socket when
+ * nothing at all, `pong` included, has arrived for two intervals, so a dead connection that never
+ * reported closing is reconnected. Call `received` on every message; call the returned `stop` once
+ * the socket closes. An interval of `0`, or a socket that cannot send, does nothing.
+ */
+/** What `socketHeartbeat` gives back: tell it a message arrived, and stop it. */
+export interface SocketHeartbeat {
+  readonly received: () => void
+  readonly stop: () => void
+}
+
+export function socketHeartbeat(
+  socket: SubscriptionSocket,
+  intervalMs: number = SOCKET_HEARTBEAT_MS,
+): SocketHeartbeat {
+  const send = socket.send?.bind(socket)
+
+  if (intervalMs <= 0 || send === undefined) {
+    return { received: () => undefined, stop: () => undefined }
+  }
+
+  let lastHeard = Date.now()
+
+  const timer = setInterval(() => {
+    if (Date.now() - lastHeard > intervalMs * 2) {
+      clearInterval(timer)
+      socket.close(SOCKET_SILENT_CLOSE, 'heartbeat timed out')
+      return
+    }
+
+    try {
+      send('ping')
+    } catch {
+      // A socket closing under the timer throws on send; its close listener reconnects.
+    }
+  }, intervalMs)
+
+  return {
+    received: () => {
+      lastHeard = Date.now()
+    },
+    stop: () => {
+      clearInterval(timer)
+    },
+  }
+}
+
+/** The subprotocols a socket opens with to carry a read grant, or none without one. */
+export function grantProtocols(grant: string | undefined): string[] | undefined {
+  return grant === undefined || grant === '' ? undefined : [grant]
 }
 
 interface SubscriptionDelivery {
@@ -589,7 +658,6 @@ interface WebSocketSubscription {
 interface ResolvedSubscription extends SubscribeEventsOptions {
   readonly transport: SubscriptionTransport
   readonly reconnectDelayMs: number
-  readonly grant?: string
 }
 
 function subscriptionSettings(
@@ -606,9 +674,17 @@ function subscriptionSettings(
     threadId: third.threadId,
     includeEphemeral: third.includeEphemeral,
     webSocket: third.webSocket,
-    grant,
+    heartbeatMs: third.heartbeatMs,
+    grant: third.grant ?? grant,
   }
 }
+
+/** The grant for one connection: the subscription's, asked again each time when it is a function. */
+const currentGrant = (settings: ResolvedSubscription): Effect.Effect<string | undefined> =>
+  Effect.promise(async () => {
+    const grant = settings.grant
+    return Predicate.isFunction(grant) ? await grant() : grant
+  })
 
 function useWebSocket(settings: ResolvedSubscription): boolean {
   if (settings.transport !== 'websocket' && settings.transport !== 'auto') {
@@ -618,7 +694,12 @@ function useWebSocket(settings: ResolvedSubscription): boolean {
   return settings.webSocket !== undefined || globalWebSocket() !== undefined
 }
 
-function eventsQuery(runId: string, fromSeq: number, settings: ResolvedSubscription): string {
+function eventsQuery(
+  runId: string,
+  fromSeq: number,
+  settings: ResolvedSubscription,
+  grant: string | undefined,
+): string {
   const params = new URLSearchParams({ fromSeq: String(fromSeq) })
 
   if (settings.threadId) {
@@ -629,8 +710,8 @@ function eventsQuery(runId: string, fromSeq: number, settings: ResolvedSubscript
     params.set('includeEphemeral', 'false')
   }
 
-  if (settings.grant) {
-    params.set('grant', settings.grant)
+  if (grant !== undefined && grant !== '') {
+    params.set('grant', grant)
   }
 
   return `/runs/${encodeURIComponent(runId)}/events?${params.toString()}`
@@ -673,56 +754,70 @@ function consumeWebSocket(
     return Effect.void
   }
 
-  const url = webSocketUrl(
-    subscription.baseUrl,
-    eventsQuery(subscription.runId, subscription.currentSeq(), subscription.settings),
-  )
+  return Effect.flatMap(currentGrant(subscription.settings), (grant) => openSocket(Socket, grant))
 
-  return Effect.callback((resume) => {
-    const socket = new Socket(url)
+  function openSocket(
+    Ctor: SubscriptionSocketConstructor,
+    grant: string | undefined,
+  ): Effect.Effect<void, LoomsClientError> {
+    // The grant rides as the subprotocol, not in the URL.
+    const url = webSocketUrl(
+      subscription.baseUrl,
+      eventsQuery(subscription.runId, subscription.currentSeq(), subscription.settings, undefined),
+    )
 
-    const finish = () => {
-      resume(Effect.void)
-    }
+    return Effect.callback((resume) => {
+      const protocols = grantProtocols(grant)
+      const socket = protocols === undefined ? new Ctor(url) : new Ctor(url, protocols)
+      const heartbeat = socketHeartbeat(socket, subscription.settings.heartbeatMs)
 
-    if (subscription.signal.aborted) {
-      socket.close()
-      finish()
-      return Effect.void
-    }
-
-    const onAbort = () => {
-      socket.close()
-      finish()
-    }
-
-    subscription.signal.addEventListener('abort', onAbort)
-
-    socket.addEventListener('message', (event) => {
-      if (!Predicate.isString(event.data)) {
-        return
+      const finish = () => {
+        heartbeat.stop()
+        resume(Effect.void)
       }
 
-      deliverSubscriptionData({
-        data: event.data,
-        runId: subscription.runId,
-        currentSeq: subscription.currentSeq,
-        setSeq: subscription.setSeq,
-        onEvent: subscription.onEvent,
-        onResync: () => {
-          socket.close()
-        },
+      if (subscription.signal.aborted) {
+        socket.close()
+        finish()
+        return Effect.void
+      }
+
+      const onAbort = () => {
+        socket.close()
+        finish()
+      }
+
+      subscription.signal.addEventListener('abort', onAbort)
+
+      socket.addEventListener('message', (event) => {
+        heartbeat.received()
+
+        if (!Predicate.isString(event.data)) {
+          return
+        }
+
+        deliverSubscriptionData({
+          data: event.data,
+          runId: subscription.runId,
+          currentSeq: subscription.currentSeq,
+          setSeq: subscription.setSeq,
+          onEvent: subscription.onEvent,
+          onResync: () => {
+            socket.close()
+          },
+        })
+      })
+
+      socket.addEventListener('close', finish)
+      socket.addEventListener('error', finish)
+
+      return Effect.sync(() => {
+        heartbeat.stop()
+        subscription.signal.removeEventListener('abort', onAbort)
+        socket.close()
       })
     })
-
-    socket.addEventListener('close', finish)
-    socket.addEventListener('error', finish)
-
-    return Effect.sync(() => {
-      subscription.signal.removeEventListener('abort', onAbort)
-      socket.close()
-    })
-  })
+  }
 }
 
 function deliverSubscriptionData(delivery: SubscriptionDelivery): void {

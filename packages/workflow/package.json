@@ -26,6 +26,11 @@
       "types": "./src/debugger/index.tsx",
       "import": "./src/debugger/index.tsx",
       "default": "./src/debugger/index.tsx"
+    },
+    "./react": {
+      "types": "./src/react/index.ts",
+      "import": "./src/react/index.ts",
+      "default": "./src/react/index.ts"
     }
   },
   "scripts": {

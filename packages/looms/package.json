@@ -137,6 +137,10 @@
       "types": "./dist/workflow/debugger/index.d.ts",
       "import": "./dist/workflow/debugger/index.js"
     },
+    "./workflow/react": {
+      "types": "./dist/workflow/react/index.d.ts",
+      "import": "./dist/workflow/react/index.js"
+    },
     "./core/sqlite-store": {
       "types": "./dist/core/sqlite-store.d.ts",
       "import": "./dist/core/sqlite-store.js"
