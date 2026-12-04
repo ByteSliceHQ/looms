@@ -1,6 +1,11 @@
 import { Data, DateTime, Effect, Fiber, Option, Predicate, Schema } from 'effect'
 
-import { absoluteHttpBase, type SubscriptionSocketConstructor } from '@looms/client'
+import {
+  absoluteHttpBase,
+  grantProtocols,
+  socketHeartbeat,
+  type SubscriptionSocketConstructor,
+} from '@looms/client'
 import {
   createEvent,
   resolveIds,
@@ -121,11 +126,16 @@ export interface LoomsClientStoreOptions {
   fetch?: typeof fetch
   /**
    * A read grant for this run (see `issueRunGrant`), or what gives the current one. Sent as
-   * `grant` on the requests that read the log, the WebSocket included, which has no other way
-   * to carry a credential across origins. Asked again on every connection, so a host can hand
-   * out short-lived grants and renew them. Never sent with a commit.
+   * `grant` on the HTTP requests that read the log, and as the WebSocket's subprotocol, which
+   * keeps it out of URLs and logs. Asked again on every connection, so a host can hand out
+   * short-lived grants and renew them. Never sent with a commit.
    */
   grant?: string | (() => string | undefined)
+  /**
+   * How often an open WebSocket is pinged. One that hears nothing, `pong` included, for two of
+   * these is closed and reconnected, so a dead connection does not sit silent. `0` turns it off.
+   */
+  heartbeatMs?: number
   coalesce?: CoalesceOption
   /**
    * `undefined` keeps the current SSE path. `websocket` and `auto` use a hibernating
@@ -529,19 +539,27 @@ export function createLoomsStore(options: LoomsClientStoreOptions): LoomsClientS
     }
   }
 
+  /** The run's current read grant, when the host gave one. */
+  const currentGrant = (): string | undefined => {
+    const grant = Predicate.isFunction(options.grant) ? options.grant() : options.grant
+    return grant === undefined || grant === '' ? undefined : grant
+  }
+
   /** Adds the run's read grant to a request that reads its log, when the host gave one. */
   const withGrant = (params: URLSearchParams): URLSearchParams => {
-    const grant = Predicate.isFunction(options.grant) ? options.grant() : options.grant
+    const grant = currentGrant()
 
-    if (grant !== undefined && grant !== '') {
+    if (grant !== undefined) {
       params.set('grant', grant)
     }
 
     return params
   }
 
-  const liveUrl = () => {
-    const params = withGrant(new URLSearchParams({ live: 'true', fromSeq: String(fromSeq) }))
+  /** The live stream's URL. A WebSocket carries the grant as its subprotocol instead. */
+  const liveUrl = (carryGrant = true) => {
+    const base = new URLSearchParams({ live: 'true', fromSeq: String(fromSeq) })
+    const params = carryGrant ? withGrant(base) : base
 
     if (options.threadId) {
       params.set('threadId', options.threadId)
@@ -781,7 +799,7 @@ export function createLoomsStore(options: LoomsClientStoreOptions): LoomsClientS
     let url: string
 
     try {
-      const http = new URL(liveUrl(), absoluteHttpBase(endpoint))
+      const http = new URL(liveUrl(false), absoluteHttpBase(endpoint))
       http.protocol = http.protocol === 'https:' ? 'wss:' : 'ws:'
       url = http.toString()
     } catch {
@@ -789,15 +807,20 @@ export function createLoomsStore(options: LoomsClientStoreOptions): LoomsClientS
       return
     }
 
-    const ws = new Ctor(url)
+    const protocols = grantProtocols(currentGrant())
+    const ws = protocols === undefined ? new Ctor(url) : new Ctor(url, protocols)
+    const heartbeat = socketHeartbeat(ws, options.heartbeatMs)
     socket = ws
 
     ws.addEventListener('open', () => {
+      heartbeat.received()
       live = true
       setStatus('live')
     })
 
     ws.addEventListener('message', (event) => {
+      heartbeat.received()
+
       if (!Predicate.isString(event.data)) {
         return
       }
@@ -808,6 +831,7 @@ export function createLoomsStore(options: LoomsClientStoreOptions): LoomsClientS
     })
 
     ws.addEventListener('close', () => {
+      heartbeat.stop()
       live = false
 
       if (socket === ws) {

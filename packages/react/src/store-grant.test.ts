@@ -131,12 +131,14 @@ describe('reaching a host on another origin', () => {
     store.dispose()
   })
 
-  test('the live socket carries the grant, which it has no header for', async () => {
+  test('the live socket carries the grant as its subprotocol, out of the URL', async () => {
     const opened: string[] = []
+    const protocolsSeen: (string | string[] | undefined)[] = []
 
     class RecordingSocket implements SubscriptionSocket {
-      constructor(url: string) {
+      constructor(url: string, protocols?: string | string[]) {
         opened.push(url)
+        protocolsSeen.push(protocols)
       }
 
       addEventListener(): void {}
@@ -160,7 +162,8 @@ describe('reaching a host on another origin', () => {
     const url = new URL(opened[0] ?? '')
 
     expect(url.protocol).toBe('ws:')
-    expect(url.searchParams.get('grant')).toBe('v1.socket.sig')
+    expect(url.searchParams.get('grant')).toBeNull()
+    expect(protocolsSeen[0]).toEqual(['v1.socket.sig'])
 
     stop()
     store.dispose()
