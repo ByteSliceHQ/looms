@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 
-import { Predicate } from 'effect'
+import { Effect, Predicate } from 'effect'
 
 import { wait, type EventEnvelope, type RunState } from '@looms/core'
 import {
@@ -15,18 +15,20 @@ import {
 } from '@looms/workflow'
 
 import { createLooms } from './looms'
+import type { WakeScheduler } from './runtime'
 
 function rootThread(state: RunState) {
   return state.rootThreadId ? state.threads[state.rootThreadId] : undefined
 }
 
+/** Starts a run and waits until it settles, giving up after ten seconds. */
 async function settle(
   definitions: WorkflowDefinition[],
   root: WorkflowDefinition,
 ): Promise<{ state: RunState; events: EventEnvelope[] }> {
   const looms = createLooms({ modules: [workflow({ definitions })] })
   const { runId } = await looms.start(root, {})
-  const deadline = Date.now() + 3_000
+  const deadline = Date.now() + 10_000
   let state = await looms.getRun(runId)
 
   while (state.status === 'running' && Date.now() < deadline) {
@@ -377,9 +379,77 @@ describe('a skipped step is not a null', () => {
 })
 
 describe('polling inside one run', () => {
-  test('a node polls on a durable timer until it has a result', async () => {
+  test('a node that asks to poll parks on a timer at its interval and does not run again', async () => {
+    const scheduled: number[] = []
     const seen: (WorkflowPolling | undefined)[] = []
-    let ready = 0
+
+    // Holds every timer, so the run stays parked however long the test takes.
+    const held: WakeScheduler = {
+      schedule: (_runId, at) => Effect.sync(() => scheduled.push(at)).pipe(Effect.asVoid),
+      cancel: () => Effect.void,
+    }
+
+    const watcher = defineWorkflow({
+      name: 'parked-watcher',
+      nodes: [
+        {
+          id: 'watch',
+          run: (ctx) => {
+            seen.push(ctx.polling)
+
+            return ctx.poll({ intervalMs: 60_000, timeoutMs: 600_000 })
+          },
+        },
+      ],
+    })
+
+    const looms = createLooms({
+      modules: [workflow({ definitions: [watcher] })],
+      scheduler: held,
+      rescanTimers: false,
+    })
+
+    const { runId } = await looms.start(watcher, {})
+    const deadline = Date.now() + 10_000
+    let state = await looms.getRun(runId)
+
+    // The node's run is a local effect, which can finish just after `start` returns.
+    while (Object.keys(state.waits).length === 0 && Date.now() < deadline) {
+      await Bun.sleep(5)
+      state = await looms.getRun(runId)
+    }
+
+    const events = await looms.getEvents(runId)
+    await looms.stop()
+
+    const requested = events.filter((event) => event.type === 'workflow.poll.requested')
+    const payload = Predicate.isObject(requested[0]?.payload) ? requested[0].payload : {}
+    const firstAt = Predicate.isNumber(payload.firstAt) ? payload.firstAt : -1
+    const timers = Object.values(state.waits).map((each) => each.on)
+
+    expect(seen).toEqual([undefined])
+    expect(requested).toHaveLength(1)
+
+    expect(payload).toMatchObject({
+      checks: 1,
+      lastAt: firstAt,
+      wakeAt: firstAt + 60_000,
+      deadlineAt: firstAt + 600_000,
+    })
+
+    expect(timers).toEqual([{ timerAt: firstAt + 60_000 }])
+    expect(scheduled).toContain(firstAt + 60_000)
+    expect(state.status).toBe('running')
+
+    expect(foldWorkflowRun(events).nodes.watch).toMatchObject({
+      status: 'waiting',
+      poll: { checks: 1 },
+    })
+  })
+
+  test('a node polls until it has a result, counting its checks, in one run', async () => {
+    const seen: (WorkflowPolling | undefined)[] = []
+    let checks = 0
 
     const watcher = defineWorkflow({
       name: 'watcher',
@@ -388,9 +458,9 @@ describe('polling inside one run', () => {
           id: 'watch',
           run: (ctx) => {
             seen.push(ctx.polling)
-            ready++
+            checks++
 
-            return ready >= 3 ? { done: true } : ctx.poll({ intervalMs: 20, timeoutMs: 5_000 })
+            return checks === 3 ? { done: true } : ctx.poll({ intervalMs: 1, timeoutMs: 600_000 })
           },
         },
       ],
@@ -401,25 +471,24 @@ describe('polling inside one run', () => {
 
     expect(state.status).toBe('completed')
     expect(rootThread(state)?.output).toEqual({ done: true })
-    expect(seen[0]).toBeUndefined()
-    expect(seen.slice(1).map((polling) => polling?.checks)).toEqual([1, 2])
-    expect(seen.every((polling) => polling?.expired !== true)).toBe(true)
+    expect(seen.map((polling) => polling?.checks)).toEqual([undefined, 1, 2])
+    expect(seen.map((polling) => polling?.expired)).toEqual([undefined, false, false])
     expect(seen[2]?.firstAt).toBe(seen[1]?.firstAt ?? -1)
-    // The host fires a timer up to 5ms before it is due.
-    expect((seen[2]?.lastAt ?? 0) - (seen[1]?.lastAt ?? 0)).toBeGreaterThanOrEqual(14)
-    expect(seen[2]?.deadlineAt).toBe((seen[1]?.firstAt ?? 0) + 5_000)
+    expect(seen[2]?.deadlineAt).toBe((seen[1]?.firstAt ?? 0) + 600_000)
     expect(events.filter((event) => event.type === 'workflow.poll.requested')).toHaveLength(2)
-    expect(events.some((event) => event.type.startsWith('runtime.run.launched'))).toBe(false)
+    expect(events.some((event) => event.type === 'runtime.run.launched')).toBe(false)
     expect(Object.keys(state.threads)).toHaveLength(1)
 
-    const view = foldWorkflowRun(events)
-
-    expect(view.nodes.watch).toMatchObject({ status: 'completed', poll: { checks: 2 } })
+    expect(foldWorkflowRun(events).nodes.watch).toMatchObject({
+      status: 'completed',
+      poll: { checks: 2 },
+    })
   })
 
   test('the check at the deadline sees expired and returns its final value', async () => {
     const seen: (WorkflowPolling | undefined)[] = []
 
+    // A timeout of zero puts the deadline at the first check, so the next check is the last.
     const patient = defineWorkflow({
       name: 'patient',
       nodes: [
@@ -430,7 +499,7 @@ describe('polling inside one run', () => {
 
             return ctx.polling?.expired === true
               ? { gaveUp: ctx.polling.checks }
-              : ctx.poll({ intervalMs: 10, timeoutMs: 25 })
+              : ctx.poll({ intervalMs: 60_000, timeoutMs: 0 })
           },
         },
       ],
@@ -438,26 +507,24 @@ describe('polling inside one run', () => {
     })
 
     const { state } = await settle([patient], patient)
-    const last = seen.at(-1)
 
     expect(state.status).toBe('completed')
-    expect(last?.expired).toBe(true)
-    expect(rootThread(state)?.output).toEqual({ gaveUp: last?.checks ?? -1 })
-    expect(seen.length).toBeLessThanOrEqual(5)
+    expect(seen.map((polling) => polling?.expired)).toEqual([undefined, true])
+    expect(rootThread(state)?.output).toEqual({ gaveUp: 1 })
   })
 
   test('asking to poll past the deadline fails the node in plain words', async () => {
     const stubborn = defineWorkflow({
       name: 'stubborn',
-      nodes: [{ id: 'watch', run: (ctx) => ctx.poll({ intervalMs: 10, timeoutMs: 20 }) }],
+      nodes: [{ id: 'watch', run: (ctx) => ctx.poll({ intervalMs: 60_000, timeoutMs: 0 }) }],
     })
 
     const { state } = await settle([stubborn], stubborn)
 
     expect(state.status).toBe('failed')
 
-    expect(rootThread(state)?.error).toMatch(
-      /^Node watch stopped polling at its deadline: \d+ checks over 0s found no result$/,
+    expect(rootThread(state)?.error).toBe(
+      'Node watch stopped polling at its deadline: 2 checks over 0s found no result',
     )
   })
 })
