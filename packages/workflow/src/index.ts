@@ -1,4 +1,5 @@
 export * from './definitions'
+export * from './failures'
 export * from './definitions-store'
 export * from './events'
 export * from './scope'

@@ -11,13 +11,16 @@ import {
 import {
   NodeStateSchema,
   nodeResultBuilders,
+  workflowSteps,
   type NodeResult,
   type NodeState,
   type WorkflowChildMode,
   type WorkflowDefinition,
   type WorkflowIteration,
+  type WorkflowPolling,
 } from './definitions'
 import { WorkflowDefinitionsTag } from './definitions-store'
+import { stepFailure, type WorkflowFailure } from './failures'
 import {
   assertJsonWithinLimit,
   DEFAULT_CHECKPOINT_SIZE_LIMIT_BYTES,
@@ -79,14 +82,25 @@ function isNodeResult(raw: JsonValue | NodeResult): raw is NodeResult {
     raw.type === 'effects' ||
     raw.type === 'switch' ||
     raw.type === 'map' ||
-    raw.type === 'loop'
+    raw.type === 'loop' ||
+    raw.type === 'poll'
   )
 }
 
 type WorkflowEvents = EventInputOf<WorkflowEvent>[]
 
-function threadFailed(threadId: string, error: string): WorkflowEvents {
-  return [{ type: 'runtime.thread.failed', payload: { threadId, error }, threadId }]
+function threadFailed(
+  threadId: string,
+  error: string,
+  cause: WorkflowFailure | null = null,
+): WorkflowEvents {
+  return [
+    {
+      type: 'runtime.thread.failed',
+      payload: cause === null ? { threadId, error } : { threadId, error, cause },
+      threadId,
+    },
+  ]
 }
 
 export const scheduleEffect = workflowModule.effect({
@@ -135,17 +149,18 @@ function failurePolicyEvents(
   const state = nodes[failed.id]
   const policy = failed.failure ?? { type: 'fail' as const }
   const error = state?.error ?? `Node ${failed.id} failed`
+  const failure = state?.failure ?? stepFailure(failed.id, state?.attempts ?? 1, error)
 
   switch (policy.type) {
     case 'retry':
       return (state?.attempts ?? 0) < policy.maxAttempts
         ? [{ type: 'workflow.node.started', payload: { nodeId: failed.id }, threadId }]
-        : threadFailed(threadId, error)
+        : threadFailed(threadId, error, failure)
     case 'skip':
       return [
         {
           type: 'workflow.node.skipped',
-          payload: { nodeId: failed.id, reason: error, cause: 'policy' },
+          payload: { nodeId: failed.id, reason: error, cause: 'policy', failure },
           threadId,
         },
       ]
@@ -153,13 +168,18 @@ function failurePolicyEvents(
       return [
         {
           type: 'workflow.node.skipped',
-          payload: { nodeId: failed.id, reason: `fallback:${policy.nodeId}`, cause: 'policy' },
+          payload: {
+            nodeId: failed.id,
+            reason: `fallback:${policy.nodeId}`,
+            cause: 'policy',
+            failure,
+          },
           threadId,
         },
         { type: 'workflow.node.started', payload: { nodeId: policy.nodeId }, threadId },
       ]
     case 'fail':
-      return threadFailed(threadId, error)
+      return threadFailed(threadId, error, failure)
 
     default: {
       const exhaustiveCheck: never = policy
@@ -247,14 +267,19 @@ export const runNodeEffect = workflowModule.effect({
         ? yield* workflows.resolve(input.definitionName, input.definitionVersion)
         : undefined
 
+      const nodes = input.nodes ?? {}
+      const now = yield* Clock.currentTimeMillis
+
       const run: NodeRun = {
         threadId: ctx.threadId,
         ids: ctx.ids,
         nodeId: input.nodeId,
         attempt: input.attempt,
         iteration: input.iteration,
+        polling: pollingAt(nodes[input.nodeId], now),
+        now,
         input: input.input ?? null,
-        nodes: input.nodes ?? {},
+        nodes,
       }
 
       if (!definition) {
@@ -271,8 +296,23 @@ interface NodeRun {
   readonly nodeId: string
   readonly attempt: number
   readonly iteration: WorkflowIteration | undefined
+  readonly polling: WorkflowPolling | undefined
+  /** When this run of the node began, for the timers a poll or sleep sets from it. */
+  readonly now: number
   readonly input: JsonValue
   readonly nodes: Readonly<Record<string, NodeState>>
+}
+
+/** Where a polling node stands at `now`, or undefined for a node that has not asked to poll. */
+function pollingAt(node: NodeState | undefined, now: number): WorkflowPolling | undefined {
+  const poll = node?.poll
+
+  return poll === undefined ? undefined : { ...poll, expired: now >= poll.deadlineAt }
+}
+
+/** The key of this run of a node: its attempt, loop iteration and poll check. */
+function runKey(run: NodeRun): string {
+  return nodeRunKey(run.nodeId, run.attempt, run.iteration?.index, run.polling?.checks)
 }
 
 function finished(run: NodeRun, result: JsonValue | null, error: string | null): WorkflowEvents {
@@ -299,9 +339,12 @@ function runNode(definition: WorkflowDefinition, run: NodeRun): Effect.Effect<Wo
           nodeDef.run({
             threadId: run.threadId,
             nodeId: run.nodeId,
+            attempt: run.attempt,
             input: run.input,
             results: nodeResults(definition, run.nodes),
+            steps: workflowSteps(run.nodes),
             iteration: run.iteration,
+            polling: run.polling,
             ...nodeResultBuilders(),
           }),
         ),
@@ -373,17 +416,48 @@ function nodeResultEvents(
         )
       }
 
-      case 'sleep': {
-        const now = yield* Clock.currentTimeMillis
-        const key = nodeRunKey(nodeId, attempt, run.iteration?.index)
-
+      case 'sleep':
         return [
           {
             type: 'workflow.sleep.requested',
             payload: {
               nodeId,
-              waitId: createWaitId(threadId, `sleep_${key}`),
-              wakeAt: now + result.ms,
+              waitId: createWaitId(threadId, `sleep_${runKey(run)}`),
+              wakeAt: run.now + result.ms,
+            },
+            threadId,
+          },
+        ] satisfies WorkflowEvents
+
+      case 'poll': {
+        const prior = run.polling
+
+        if (prior?.expired === true) {
+          const seconds = Math.round((prior.deadlineAt - prior.firstAt) / 1_000)
+
+          return finished(
+            run,
+            null,
+            `Node ${nodeId} stopped polling at its deadline: ${prior.checks + 1} checks over ${seconds}s found no result`,
+          )
+        }
+
+        const firstAt = prior?.firstAt ?? run.now
+        const deadlineAt = prior?.deadlineAt ?? run.now + result.timeoutMs
+        const checks = (prior?.checks ?? 0) + 1
+
+        return [
+          {
+            type: 'workflow.poll.requested',
+            payload: {
+              nodeId,
+              attempt,
+              waitId: createWaitId(threadId, `poll_${runKey(run)}`),
+              wakeAt: Math.min(run.now + result.intervalMs, deadlineAt),
+              checks,
+              firstAt,
+              lastAt: run.now,
+              deadlineAt,
             },
             threadId,
           },
@@ -419,6 +493,7 @@ function nodeResultEvents(
               items: result.items,
               concurrency: result.concurrency,
               limitBytes,
+              onItemFailure: result.onItemFailure ?? 'stop',
               ...childPolicy(definition),
             },
             threadId,

@@ -43,9 +43,17 @@ export interface WorkflowEdge {
 
 export type GraphNodeStatuses = Record<string, NodeState['status']>
 
-/** Distinguishes each attempt, and each loop iteration within it, of one node. */
-export function nodeRunKey(nodeId: string, attempt: number, iteration?: number): string {
-  return iteration === undefined ? `${nodeId}_${attempt}` : `${nodeId}_${attempt}_${iteration}`
+/** Distinguishes each attempt, each loop iteration within it, and each poll check, of one node. */
+export function nodeRunKey(
+  nodeId: string,
+  attempt: number,
+  iteration?: number,
+  check?: number,
+): string {
+  const base =
+    iteration === undefined ? `${nodeId}_${attempt}` : `${nodeId}_${attempt}_${iteration}`
+
+  return check === undefined ? base : `${base}_p${check}`
 }
 
 export function iterationChildWorkflowId(
