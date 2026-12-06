@@ -78,6 +78,18 @@ class AgentExecutionError extends Data.TaggedError('AgentExecutionError')<{
   }
 }
 
+/**
+ * What an agent says when it reaches `maxTurns`: that it stopped after that many turns without
+ * finishing, and the limit that stopped it.
+ */
+export function turnLimitReached(maxTurns: number, conversational: boolean): string {
+  const turns = maxTurns === 1 ? '1 turn' : `${maxTurns} turns`
+
+  return conversational
+    ? `The agent stopped after ${turns} without answering this message: its limit is maxTurns: ${maxTurns} per message`
+    : `The agent stopped after ${turns} without finishing: its limit is maxTurns: ${maxTurns}`
+}
+
 function findTool(tools: ToolLike[], name: string): ToolLike | undefined {
   return tools.find((tool) => tool.name === name)
 }
@@ -87,6 +99,7 @@ function findTool(tools: ToolLike[], name: string): ToolLike | undefined {
  * subagent depth limit holds across runs as `agent.lineage` holds it across threads. A host that
  * declares its run attributes must declare this one for run tools to launch.
  */
+
 export const AGENT_DEPTH_ATTRIBUTE = 'agentDepth'
 
 /** The depth a run's attributes carry, or 0. */
@@ -331,11 +344,13 @@ function runCallLlm(args: {
             { type: 'runtime.thread.failed', payload: { threadId, error }, threadId },
           ]
 
-    if (countedTurn > (definition.maxTurns ?? 20)) {
+    const maxTurns = definition.maxTurns ?? 20
+
+    if (countedTurn > maxTurns) {
       // The turn is spent even though no model was asked, so the next message starts a new one.
       return [
         { type: 'agent.turn.started', payload: { turn, messageCount: messages.length }, threadId },
-        ...cannotAnswer(`Max turns exceeded (${definition.maxTurns ?? 20})`),
+        ...cannotAnswer(turnLimitReached(maxTurns, definition.conversational === true)),
       ]
     }
 
