@@ -7,6 +7,7 @@ export {
   isJsonString,
   stringifyJson,
   stringifyJsonPretty,
+  withCause,
 } from './types'
 export * from './ids'
 export * from './worker-callback'

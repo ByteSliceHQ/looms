@@ -55,6 +55,8 @@ export type CompleteEffect = {
 export type FailEffect = {
   type: 'runtime.fail'
   error: string
+  /** A structured record of why the thread failed, carried on `runtime.thread.failed`. */
+  cause?: JsonValue
 }
 
 export type CancelEffect = {
@@ -150,6 +152,7 @@ export const RuntimeEffectSchema = Schema.Union([
   Schema.Struct({
     type: Schema.Literal('runtime.fail'),
     error: Schema.String,
+    cause: Schema.optional(Schema.Json),
   }),
   Schema.Struct({
     type: Schema.Literal('runtime.cancel'),
@@ -595,12 +598,15 @@ export function wait(args: { waitId: string; on: WaitCondition; tag?: JsonValue 
 export interface WaitOutcome {
   readonly result: JsonValue | null
   readonly error: string | null
+  /** The structured cause a failed thread or child run carried, when the wait failed with one. */
+  readonly cause: JsonValue | null
 }
 
 /**
  * Reads the outcome of a satisfied wait. The wait fails when the satisfying event's payload has an
  * `error`, or when the waiter put an `error` on the wait's tag (such as a timeout that loses a
- * race). Otherwise the result is the payload's `output`, else the whole payload.
+ * race); the payload's `cause` comes with that error. Otherwise the result is the payload's
+ * `output` when the payload has one, null included, else the whole payload.
  */
 export function waitOutcome(
   satisfied: JsonValue | undefined,
@@ -614,13 +620,20 @@ export function waitOutcome(
   const error = Predicate.isString(payload.error) ? payload.error : tagError
 
   if (error !== null) {
-    return { result: null, error }
+    const cause = Predicate.isString(payload.error) ? asJson(payload.cause) : null
+
+    return { result: null, error, cause }
   }
 
-  const result = payload.output ?? (Predicate.isObject(satisfied) ? satisfied.payload : fallback)
+  const result =
+    'output' in payload
+      ? payload.output
+      : Predicate.isObject(satisfied)
+        ? satisfied.payload
+        : fallback
 
   // SAFETY: wait results are persisted JSON event payloads.
-  return { result: asJson(result) ?? null, error: null }
+  return { result: asJson(result) ?? null, error: null, cause: null }
 }
 
 export function emit<E extends EventInput = EventInput>(event: E, tag?: string): EmitEffect<E> {
@@ -631,8 +644,10 @@ export function complete(output: JsonValue): CompleteEffect {
   return { type: 'runtime.complete', output }
 }
 
-export function fail(error: string): FailEffect {
-  return { type: 'runtime.fail', error }
+export function fail(error: string, cause?: JsonValue): FailEffect {
+  return cause === undefined
+    ? { type: 'runtime.fail', error }
+    : { type: 'runtime.fail', error, cause }
 }
 
 export function cancel(threadId: string, tag?: string): CancelEffect {

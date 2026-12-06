@@ -16,6 +16,7 @@ import {
   type DefinitionResolver,
   type RunLauncher,
   type RuntimeEffect,
+  withCause,
 } from '@looms/core'
 
 import { threadStartedEvents } from './helpers'
@@ -115,7 +116,7 @@ export function dispatchEffect(
           return Effect.succeed([
             {
               type: 'runtime.thread.failed',
-              payload: { threadId: currentThreadId, error: eff.error },
+              payload: withCause({ threadId: currentThreadId, error: eff.error }, eff.cause),
               threadId: currentThreadId,
             },
           ])

@@ -26,6 +26,7 @@ import {
   type RunCursor,
   type RunLauncher,
   type RunState,
+  withCause,
 } from '@looms/core'
 
 import { childCloseCancellations, notifyLaunchingParent } from './child-run'
@@ -827,10 +828,7 @@ export function createWakeEngine(options: WakeEngineOptions): LoomsRuntime['wake
                     runId,
                     {
                       type: 'runtime.run.completed',
-                      payload: {
-                        output: root.output,
-                        error: root.error,
-                      },
+                      payload: withCause({ output: root.output, error: root.error }, root.cause),
                       threadId: null,
                       origin: { type: 'system' },
                     },

@@ -131,6 +131,33 @@ describe('waitOutcome', () => {
     expect(waitOutcome({ type: 'x', payload: { output: 42 } }, { nodeId: 'a' })).toEqual({
       result: 42,
       error: null,
+      cause: null,
+    })
+  })
+
+  test('returns a null output as null, not the whole payload', () => {
+    expect(waitOutcome({ type: 'x', payload: { nodeId: 'a', output: null } }, {})).toEqual({
+      result: null,
+      error: null,
+      cause: null,
+    })
+  })
+
+  test('returns the whole payload when it has no output', () => {
+    expect(waitOutcome({ type: 'x', payload: { approved: true } }, {})).toEqual({
+      result: { approved: true },
+      error: null,
+      cause: null,
+    })
+  })
+
+  test('carries the cause of a failure', () => {
+    const cause = { nodeId: 'charge', message: 'declined' }
+
+    expect(waitOutcome({ type: 'x', payload: { error: 'declined', cause } }, {})).toEqual({
+      result: null,
+      error: 'declined',
+      cause,
     })
   })
 
@@ -138,6 +165,7 @@ describe('waitOutcome', () => {
     expect(waitOutcome({ type: 'x', payload: { error: 'boom' } }, {})).toEqual({
       result: null,
       error: 'boom',
+      cause: null,
     })
   })
 
@@ -147,6 +175,7 @@ describe('waitOutcome', () => {
     expect(waitOutcome(satisfied, { error: 'Approval a timed out' })).toEqual({
       result: null,
       error: 'Approval a timed out',
+      cause: null,
     })
   })
 
@@ -154,6 +183,7 @@ describe('waitOutcome', () => {
     expect(waitOutcome(undefined, {}, { waited: true })).toEqual({
       result: { waited: true },
       error: null,
+      cause: null,
     })
   })
 })

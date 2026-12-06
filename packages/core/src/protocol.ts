@@ -27,6 +27,8 @@ export const protocolCatalog = defineEventCatalog('runtime', {
   'run.completed': Schema.Struct({
     output: Schema.NullOr(JsonValueSchema),
     error: Schema.NullOr(Schema.String),
+    /** The root thread's structured cause, when it failed with one. */
+    cause: Schema.optional(JsonValueSchema),
   }),
   'run.cancelled': Schema.Struct({
     reason: Schema.optional(Schema.String),
@@ -51,6 +53,8 @@ export const protocolCatalog = defineEventCatalog('runtime', {
     ]),
     output: Schema.NullOr(JsonValueSchema),
     error: Schema.NullOr(Schema.String),
+    /** The child's structured cause, when its root thread failed with one. */
+    cause: Schema.optional(JsonValueSchema),
   }),
   'child.close.requested': Schema.Struct({
     policy: Schema.Union([Schema.Literal('terminate'), Schema.Literal('wait')]),
@@ -77,6 +81,11 @@ export const protocolCatalog = defineEventCatalog('runtime', {
   'thread.failed': Schema.Struct({
     threadId: Schema.String,
     error: Schema.String,
+    /**
+     * A structured record of why the thread failed, in the shape its kind defines (a workflow
+     * names the step, item and child that failed). Readers that do not know the shape use `error`.
+     */
+    cause: Schema.optional(JsonValueSchema),
   }),
   'thread.cancelled': Schema.Struct({
     threadId: Schema.String,

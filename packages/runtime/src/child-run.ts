@@ -3,6 +3,7 @@ import { Effect } from 'effect'
 import {
   descendantThreadIds,
   isTerminalStatus,
+  withCause,
   type EventInput,
   type RunLauncher,
   type RunState,
@@ -29,12 +30,10 @@ export function notifyLaunchingParent(
     [
       {
         type: 'runtime.child.settled',
-        payload: {
-          runId,
-          status,
-          output: root?.output ?? null,
-          error,
-        },
+        payload: withCause(
+          { runId, status, output: root?.output ?? null, error },
+          status === 'completed' ? undefined : root?.cause,
+        ),
         threadId: launchedBy.threadId,
         idempotencyKey: `child-settled:${runId}`,
         origin: { type: 'run', runId },

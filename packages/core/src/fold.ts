@@ -271,14 +271,17 @@ function applyProtocol(state: RunState, event: EventEnvelope, registry: FoldRegi
         return state
       }
 
-      return dropThreadWork(
-        putThread(state, {
-          ...existing,
-          status: 'failed',
-          error: readString(payload, 'error') ?? 'failed',
-        }),
-        threadId,
-      )
+      const failed: ThreadRecord = {
+        ...existing,
+        status: 'failed',
+        error: readString(payload, 'error') ?? 'failed',
+      }
+
+      if (payload.cause !== undefined) {
+        failed.cause = payload.cause
+      }
+
+      return dropThreadWork(putThread(state, failed), threadId)
     }
 
     case 'runtime.thread.cancelled': {
