@@ -31,6 +31,13 @@ export function summarizeWorkflowEvent(event: DebuggerEvent): EventSummary | und
       }
     case 'workflow.sleep.requested':
       return { title: 'sleep', detail: jsonText(payload.nodeId) }
+    case 'workflow.poll.requested':
+      return {
+        title: 'poll',
+        detail: `${jsonText(payload.nodeId) ?? ''} · check ${compactJson(payload.checks ?? null)}`,
+      }
+    case 'workflow.map.requested':
+      return { title: 'workflow map', detail: jsonText(payload.nodeId) }
     case 'workflow.effects.requested':
       return { title: 'workflow effects', detail: jsonText(payload.nodeId) }
     default:

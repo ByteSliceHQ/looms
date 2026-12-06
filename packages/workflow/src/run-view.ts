@@ -9,19 +9,30 @@ import {
 // Type only: the workflow package's main entry runs on servers, which do not load React.
 import type { LiveFoldDefinition } from '@looms/react'
 
+import type { NodePoll } from './definitions'
 import {
+  WorkflowEffectsRequestedPayloadSchema,
+  WorkflowMapRequestedPayloadSchema,
   WorkflowNodeFinishedPayloadSchema,
   WorkflowNodeSkippedPayloadSchema,
   WorkflowNodeStartedPayloadSchema,
+  WorkflowPollRequestedPayloadSchema,
+  WorkflowSleepRequestedPayloadSchema,
   WorkflowSpawnRequestedPayloadSchema,
 } from './events'
+import { readWorkflowFailure, type WorkflowFailure } from './failures'
 
 /** One workflow node as a page shows it, from its first start to how it ended. */
 export interface WorkflowViewNode {
   readonly nodeId: string
-  readonly status: 'running' | 'completed' | 'failed' | 'skipped'
+  /** `waiting` is a running node parked on a child, a map, a sleep, a poll, or a wait. */
+  readonly status: 'running' | 'waiting' | 'completed' | 'failed' | 'skipped'
   readonly result: JsonValue | null
   readonly error: string | null
+  /** Why it failed, as data: the step, item and child that failed. Set for a policy skip too. */
+  readonly failure: WorkflowFailure | null
+  /** Where a polling node stands: its checks, first and latest check, and deadline. */
+  readonly poll: NodePoll | null
   /** The case a router chose, for a node that branches; null otherwise. */
   readonly branch: string | null
   /** Why it was skipped: no active branch led to it (`inactive`), or a policy held it back. */
@@ -46,6 +57,8 @@ export interface WorkflowRunView {
   readonly input: JsonValue | null
   readonly output: JsonValue | null
   readonly error: string | null
+  /** Why the run failed, as data, when its root workflow failed with a recorded failure. */
+  readonly failure: WorkflowFailure | null
   readonly startedAt: number | null
   readonly finishedAt: number | null
   readonly nodes: Readonly<Record<string, WorkflowViewNode>>
@@ -61,6 +74,7 @@ const EMPTY: WorkflowRunView = {
   input: null,
   output: null,
   error: null,
+  failure: null,
   startedAt: null,
   finishedAt: null,
   nodes: {},
@@ -83,6 +97,25 @@ const readNodeStarted = decode(WorkflowNodeStartedPayloadSchema)
 const readNodeFinished = decode(WorkflowNodeFinishedPayloadSchema)
 const readNodeSkipped = decode(WorkflowNodeSkippedPayloadSchema)
 const readSpawn = decode(WorkflowSpawnRequestedPayloadSchema)
+const readMap = decode(WorkflowMapRequestedPayloadSchema)
+const readSleep = decode(WorkflowSleepRequestedPayloadSchema)
+const readPoll = decode(WorkflowPollRequestedPayloadSchema)
+const readEffects = decode(WorkflowEffectsRequestedPayloadSchema)
+const readWaitSatisfied = decode(protocolCatalog.entries['wait.satisfied'])
+
+/** Marks a running node as waiting, with its poll when it polls. A node not running is left alone. */
+function asWaiting(view: WorkflowRunView, nodeId: string, poll?: NodePoll): WorkflowRunView {
+  const node = view.nodes[nodeId]
+
+  if (node === undefined || (node.status !== 'running' && node.status !== 'waiting')) {
+    return view
+  }
+
+  return {
+    ...view,
+    nodes: { ...view.nodes, [nodeId]: { ...node, status: 'waiting', poll: poll ?? node.poll } },
+  }
+}
 
 /** Whether an event belongs to the followed thread. Before the run starts, none does. */
 const followed = (view: WorkflowRunView, event: AnyEventEnvelope): boolean =>
@@ -134,6 +167,7 @@ function reduceView(view: WorkflowRunView, event: AnyEventEnvelope): WorkflowRun
         status: failed ? 'failed' : 'completed',
         output: completed.output,
         error: failed ? completed.error : null,
+        failure: failed ? readWorkflowFailure(completed.cause) : null,
         finishedAt: event.ts,
       }
     }
@@ -153,6 +187,8 @@ function reduceView(view: WorkflowRunView, event: AnyEventEnvelope): WorkflowRun
         status: 'running',
         result: null,
         error: null,
+        failure: null,
+        poll: null,
         attempts: (current?.attempts ?? 0) + 1,
         startedAt: current?.startedAt ?? event.ts,
         finishedAt: null,
@@ -176,6 +212,8 @@ function reduceView(view: WorkflowRunView, event: AnyEventEnvelope): WorkflowRun
         status: failed ? 'failed' : 'completed',
         result: finished.result,
         error: failed ? finished.error : null,
+        failure: failed ? (finished.failure ?? null) : null,
+        poll: current?.poll ?? null,
         attempts: Math.max(1, current?.attempts ?? 0),
         startedAt: current?.startedAt ?? event.ts,
         finishedAt: event.ts,
@@ -197,6 +235,8 @@ function reduceView(view: WorkflowRunView, event: AnyEventEnvelope): WorkflowRun
         status: 'skipped',
         result: null,
         error: null,
+        failure: skipped.failure ?? null,
+        poll: null,
         branch: null,
         skipCause: skipped.cause,
         attempts: current?.attempts ?? 0,
@@ -206,17 +246,70 @@ function reduceView(view: WorkflowRunView, event: AnyEventEnvelope): WorkflowRun
       }))
     }
 
-    case 'workflow.spawn.requested': {
-      const spawn = followed(view, event) ? readSpawn(event) : undefined
+    case 'workflow.map.requested': {
+      const map = followed(view, event) ? readMap(event) : undefined
 
-      if (spawn === undefined || spawn.execution !== 'run') {
+      return map === undefined ? view : asWaiting(view, map.nodeId)
+    }
+
+    case 'workflow.sleep.requested': {
+      const sleep = followed(view, event) ? readSleep(event) : undefined
+
+      return sleep === undefined ? view : asWaiting(view, sleep.nodeId)
+    }
+
+    case 'workflow.poll.requested': {
+      const poll = followed(view, event) ? readPoll(event) : undefined
+
+      if (poll === undefined) {
         return view
       }
 
+      const { checks, firstAt, lastAt, deadlineAt } = poll
+
+      return asWaiting(view, poll.nodeId, { checks, firstAt, lastAt, deadlineAt })
+    }
+
+    case 'workflow.effects.requested': {
+      const requested = followed(view, event) ? readEffects(event) : undefined
+
+      return requested !== undefined &&
+        requested.effects.some((effect) => effect.type === 'runtime.wait')
+        ? asWaiting(view, requested.nodeId)
+        : view
+    }
+
+    case 'runtime.wait.satisfied': {
+      const satisfied = followed(view, event) ? readWaitSatisfied(event) : undefined
+      const tag = satisfied?.tag
+      const nodeId = Predicate.isObject(tag) && Predicate.isString(tag.nodeId) ? tag.nodeId : null
+      const node = nodeId === null ? undefined : view.nodes[nodeId]
+
+      if (nodeId === null || node === undefined || node.status !== 'waiting') {
+        return view
+      }
+
+      // A poll's timer wakes the node to check again; any other wait it was parked on is answered.
+      return { ...view, nodes: { ...view.nodes, [nodeId]: { ...node, status: 'running' } } }
+    }
+
+    case 'workflow.spawn.requested': {
+      const spawn = followed(view, event) ? readSpawn(event) : undefined
+
+      if (spawn === undefined) {
+        return view
+      }
+
+      const parked = asWaiting(view, spawn.nodeId)
+
+      if (spawn.execution !== 'run') {
+        return parked
+      }
+
       return {
-        ...view,
+        ...parked,
         pendingChildren: {
-          ...view.pendingChildren,
+          ...parked.pendingChildren,
           [spawn.definitionName]: [
             ...(view.pendingChildren[spawn.definitionName] ?? []),
             spawn.nodeId,

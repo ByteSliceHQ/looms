@@ -59,6 +59,11 @@ export function cleanUndefined(value: unknown): JsonValue {
   return cleanJsonValue(value) ?? null
 }
 
+/** A failure payload with its structured `cause` beside it, when there is one. */
+export function withCause(payload: JsonObject, cause: JsonValue | undefined): JsonObject {
+  return cause === undefined ? payload : { ...payload, cause }
+}
+
 /** Mark a JSON-serializable struct as a log payload, stripping undefined fields. */
 export const asJson = cleanUndefined
 

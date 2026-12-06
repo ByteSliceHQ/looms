@@ -222,7 +222,8 @@ describe('conversational agent turns', () => {
 
     expect(replies.at(-1)?.payload).toMatchObject({
       status: 'failed',
-      error: 'Max turns exceeded (3)',
+      error:
+        'The agent stopped after 3 turns without answering this message: its limit is maxTurns: 3 per message',
     })
 
     const after = await looms.signal(runId, [userMessage({ content: 'q3' })])

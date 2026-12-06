@@ -24,6 +24,8 @@ export interface ThreadRecord {
   input: JsonValue
   output: JsonValue | null
   error: string | null
+  /** The structured cause `runtime.thread.failed` carried, when it carried one. */
+  cause?: JsonValue
   state: JsonValue
 }
 
@@ -173,6 +175,7 @@ export const RunStateSchema = Schema.Struct({
       input: JsonValueSchema,
       output: Schema.NullOr(JsonValueSchema),
       error: Schema.NullOr(Schema.String),
+      cause: Schema.optional(JsonValueSchema),
       state: JsonValueSchema,
     }),
   ),

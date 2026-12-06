@@ -112,6 +112,36 @@ bun approval.ts`}</CodeBlock>
         thread with a deterministic ID, and outputs keep input order. Inputs, outputs, and iteration
         state have configurable UTF-8 byte limits.
       </p>
+      <p>
+        A map or fan-out fails at its first failed item and cancels the items still running. Pass{' '}
+        <code>{"{ onItemFailure: 'continue' }"}</code> as the last argument to run every item and
+        fail once all have reported.
+      </p>
+      <h3 id="workflow-failures">Failures as data</h3>
+      <p>
+        A failed node records a <code>WorkflowFailure</code> beside its error text: the node, its
+        attempt, the message, the child it ran when that child&apos;s failure failed it (how it ran
+        the child, the item or iteration index, the child&apos;s thread and run ids, and the
+        child&apos;s own failure), and for a map or fan-out how every item ended. Item outputs and
+        failures are kept up to a bound, with counts beyond it, so a caller can say &quot;7 of 9
+        done; item 2 failed&quot;. It is on <code>workflow.node.finished</code> as{' '}
+        <code>failure</code>, and on the run&apos;s <code>runtime.thread.failed</code>,{' '}
+        <code>runtime.child.settled</code>, and <code>runtime.run.completed</code> as{' '}
+        <code>cause</code>, so a parent&apos;s failure holds its children&apos;s however deep they
+        nest, and a retry keeps the failure of its last attempt. Read a <code>cause</code> with{' '}
+        <code>readWorkflowFailure</code>; <code>workflowRunFold</code> and the <code>nodes</code>{' '}
+        projection carry it too.
+      </p>
+      <h3 id="workflow-steps">Step statuses</h3>
+      <p>
+        <code>ctx.results</code> holds each node&apos;s output, and a node that did not run reads as
+        null. <code>ctx.steps</code> tells the two apart: each node&apos;s status (
+        <code>pending</code>, <code>running</code>, <code>waiting</code>, <code>completed</code>,{' '}
+        <code>failed</code>, or <code>skipped</code>), why it was skipped (<code>inactive</code> for
+        a branch not taken, <code>policy</code> for a failure a policy held back), its attempts, and
+        its failure. <code>ctx.attempt</code> is the attempt running. A wait for an event whose
+        payload has <code>output: null</code> gives null, not the whole payload.
+      </p>
       <h2 id="custom-thread">
         Your own execution kind
         <a className="heading-anchor" href="#custom-thread" aria-label="Link to this section">

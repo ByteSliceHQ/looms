@@ -169,4 +169,68 @@ describe('workflowRunFold', () => {
     expect(workflowRunFold()).toBe(workflowRunFold())
     expect(workflowRunFold({ threadId: 'a' })).not.toBe(workflowRunFold())
   })
+
+  test('a node is waiting while it polls, and running again when its timer wakes it', () => {
+    const poll = { checks: 1, firstAt: 1_010, lastAt: 1_010, deadlineAt: 61_010 }
+
+    const asked = events([
+      started(1_000),
+      node('started', { nodeId: 'watch' }, 1_010),
+      {
+        type: 'workflow.poll.requested',
+        threadId: ROOT,
+        ts: 1_011,
+        payload: { nodeId: 'watch', attempt: 1, waitId: 'w1', wakeAt: 6_010, ...poll },
+      },
+    ])
+
+    expect(foldWorkflowRun(asked).nodes['watch']).toMatchObject({ status: 'waiting', poll })
+
+    const woke = foldWorkflowRun([
+      ...asked,
+      createEvent(
+        'run_wf',
+        {
+          type: 'runtime.wait.satisfied',
+          threadId: ROOT,
+          ts: 6_010,
+          payload: {
+            waitId: 'w1',
+            tag: { nodeId: 'watch', attempt: 1, poll: 1 },
+            event: { id: 'evt_t', type: 'runtime.timer.fired', payload: {} },
+          },
+        },
+        { seq: 4 },
+      ),
+    ])
+
+    expect(woke.nodes['watch']).toMatchObject({ status: 'running', poll })
+  })
+
+  test('a failed run carries its failure as data', () => {
+    const failure = {
+      nodeId: 'items',
+      attempt: 1,
+      message: 'item refused',
+      child: null,
+      items: null,
+    }
+
+    const view = foldWorkflowRun(
+      events([
+        started(1_000),
+        node('started', { nodeId: 'items' }, 1_010),
+        node('finished', { nodeId: 'items', result: null, error: 'item refused', failure }, 1_020),
+        {
+          type: 'runtime.run.completed',
+          threadId: ROOT,
+          ts: 1_030,
+          payload: { output: null, error: 'item refused', cause: failure },
+        },
+      ]),
+    )
+
+    expect(view.failure).toEqual(failure)
+    expect(view.nodes['items']).toMatchObject({ status: 'failed', failure })
+  })
 })

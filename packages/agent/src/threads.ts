@@ -82,7 +82,7 @@ function waitResult(satisfied: JsonValue | undefined, tag: JsonValue): WaitOutco
     const payload = satisfied.payload
 
     if (payload.status === 'completed') {
-      return { result: payload.output ?? null, error: null }
+      return { result: payload.output ?? null, error: null, cause: null }
     }
 
     const status = Predicate.isString(payload.status) ? payload.status : 'ended'
@@ -90,6 +90,7 @@ function waitResult(satisfied: JsonValue | undefined, tag: JsonValue): WaitOutco
     return {
       result: null,
       error: Predicate.isString(payload.error) ? payload.error : `The run ${status}.`,
+      cause: payload.cause ?? null,
     }
   }
 

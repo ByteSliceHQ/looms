@@ -3,6 +3,7 @@ import { Schema } from 'effect'
 
 import { DEFAULT_DEFINITION_VERSION, type JsonValue, type RuntimeEffect } from '@looms/core'
 
+import { WorkflowFailureSchema, type WorkflowFailure } from './failures'
 import {
   DEFAULT_GRAPH_CONCURRENCY,
   getReadyNodeIds,
@@ -21,6 +22,15 @@ export const NodeStatusSchema = Schema.Union([
 ])
 export type NodeStatus = Schema.Schema.Type<typeof NodeStatusSchema>
 
+/** Where a polling node stands: how many checks it has made, when the first and latest ran, and its deadline. */
+export const NodePollSchema = Schema.Struct({
+  checks: Schema.Finite,
+  firstAt: Schema.Finite,
+  lastAt: Schema.Finite,
+  deadlineAt: Schema.Finite,
+})
+export type NodePoll = Schema.Schema.Type<typeof NodePollSchema>
+
 export const NodeStateSchema = Schema.Struct({
   status: NodeStatusSchema,
   result: Schema.NullOr(Schema.Json),
@@ -30,6 +40,12 @@ export const NodeStateSchema = Schema.Struct({
   /** Policy skips (skip/fallback) still satisfy dependents; inactive skips propagate. */
   skipCause: Schema.optional(Schema.Union([Schema.Literal('inactive'), Schema.Literal('policy')])),
   iteration: Schema.optional(Schema.Struct({ index: Schema.Finite, previous: Schema.Json })),
+  /** Why it failed, for a node that failed or that a policy skipped after it failed. */
+  failure: Schema.optional(WorkflowFailureSchema),
+  /** Set while a running node is parked on a child, a map, a sleep, a poll, or a wait. */
+  waiting: Schema.optional(Schema.Boolean),
+  /** Set while a node polls with `ctx.poll`. */
+  poll: Schema.optional(NodePollSchema),
 })
 export type NodeState = Schema.Schema.Type<typeof NodeStateSchema>
 
@@ -46,13 +62,67 @@ export interface WorkflowIteration {
   readonly previous: JsonValue
 }
 
+/**
+ * A step of the workflow as another step reads it. `completed` is a step that ran and returned,
+ * whatever its value (null included); `skipped` one that did not run, because no active branch
+ * led to it (`skipCause: 'inactive'`) or because a policy held it back after it failed
+ * (`'policy'`); `waiting` one that is running and parked on a child, a sleep, a poll, or a wait.
+ */
+export interface WorkflowStep {
+  readonly status: 'pending' | 'running' | 'waiting' | 'completed' | 'failed' | 'skipped'
+  readonly skipCause: 'inactive' | 'policy' | null
+  /** How many times it started. More than one is a retry. */
+  readonly attempts: number
+  /** Why it failed, for a step that failed or that a policy skipped after it failed. */
+  readonly failure: WorkflowFailure | null
+}
+
+/** Where a polling node stands when it runs again after `ctx.poll`. */
+export interface WorkflowPolling {
+  /** How many checks it made before this one. */
+  readonly checks: number
+  /** When it first asked to poll, and when its latest check ran, in epoch milliseconds. */
+  readonly firstAt: number
+  readonly lastAt: number
+  /** When polling stops: `firstAt` plus the timeout the first request gave. */
+  readonly deadlineAt: number
+  /**
+   * True on the check that runs at the deadline. The node should return its final value: asking
+   * to poll again fails the node.
+   */
+  readonly expired: boolean
+}
+
+export interface WorkflowPollOptions {
+  /** How long to wait between checks, in milliseconds. */
+  readonly intervalMs: number
+  /** How long to keep polling from the first check, in milliseconds. */
+  readonly timeoutMs: number
+}
+
+/** What to do with the other items when one item of a map or fan-out fails. */
+export interface WorkflowMapOptions {
+  /**
+   * `stop` (the default) fails the node at the first failed item and cancels the items still
+   * running. `continue` runs every item, then fails the node with every item's outcome.
+   */
+  readonly onItemFailure?: 'stop' | 'continue'
+}
+
 export interface WorkflowNodeContext<TInput = JsonValue> {
   readonly threadId: string
   readonly nodeId: string
+  /** Which attempt of this node is running: above 1 when a retry policy runs it again. */
+  readonly attempt: number
   readonly input: TInput
+  /** Each node's output. A node that did not run reads as null; `steps` tells the two apart. */
   readonly results: { [nodeId: string]: JsonValue | null }
+  /** Each node's status: whether it ran, was skipped, failed, or is still running or waiting. */
+  readonly steps: { readonly [nodeId: string]: WorkflowStep }
   /** Set when a `loop` node is re-run after one of its iterations completed. */
   readonly iteration: WorkflowIteration | undefined
+  /** Set when a node runs again after asking to `poll`. */
+  readonly polling: WorkflowPolling | undefined
   /**
    * Run one child and finish with its output. `execution` overrides the workflow's
    * `childExecution` for this child alone: `run` launches it as a run of its own.
@@ -65,14 +135,26 @@ export interface WorkflowNodeContext<TInput = JsonValue> {
   sleep(ms: number): NodeResult
   effects(effects: RuntimeEffect[]): NodeResult
   /** Run one child per item, one at a time, and finish with the ordered outputs. */
-  map(child: WorkflowChild, items: readonly JsonValue[]): NodeResult
+  map(child: WorkflowChild, items: readonly JsonValue[], options?: WorkflowMapOptions): NodeResult
   /** Run one child per item with bounded concurrency and finish with the ordered outputs. */
-  fanout(child: WorkflowChild, items: readonly JsonValue[], concurrency?: number): NodeResult
+  fanout(
+    child: WorkflowChild,
+    items: readonly JsonValue[],
+    concurrency?: number,
+    options?: WorkflowMapOptions,
+  ): NodeResult
   /**
    * Run one child iteration, then re-run this node with `ctx.iteration`. Returning a value
    * instead ends the loop; reaching `maxIterations` ends it with the last iteration's output.
    */
   loop(child: WorkflowChild, input: JsonValue, options: { maxIterations: number }): NodeResult
+  /**
+   * Run this node again after `intervalMs` on a durable timer, in the same run, until it returns a
+   * value. Each re-run sees `ctx.polling`; the check at the deadline sees `expired: true` and
+   * should return its final value. The node's state keeps only the first and latest check and a
+   * count, whatever the number of checks.
+   */
+  poll(options: WorkflowPollOptions): NodeResult
 }
 
 export type NodeResult =
@@ -96,6 +178,7 @@ export type NodeResult =
       version: string
       items: readonly JsonValue[]
       concurrency: number
+      onItemFailure?: 'stop' | 'continue'
     }
   | {
       type: 'loop'
@@ -105,6 +188,7 @@ export type NodeResult =
       input: JsonValue
       maxIterations: number
     }
+  | { type: 'poll'; intervalMs: number; timeoutMs: number }
 
 export type WorkflowFailurePolicy =
   | { readonly type: 'fail' }
@@ -229,6 +313,24 @@ export function readyNodes(
   return getReadyNodeIds(workflow, states)
 }
 
+/** Each node's status as another step reads it in `ctx.steps`. */
+export function workflowSteps(nodes: Readonly<Record<string, NodeState>>): {
+  [nodeId: string]: WorkflowStep
+} {
+  return Object.fromEntries(
+    Object.entries(nodes).map(([nodeId, node]) => {
+      const step: WorkflowStep = {
+        status: node.status === 'running' && node.waiting === true ? 'waiting' : node.status,
+        skipCause: node.status === 'skipped' ? (node.skipCause ?? 'inactive') : null,
+        attempts: node.attempts ?? 0,
+        failure: node.failure ?? null,
+      }
+
+      return [nodeId, step]
+    }),
+  )
+}
+
 function childRef(child: WorkflowChild) {
   return {
     kind: child.kind,
@@ -241,19 +343,24 @@ function iterations(
   child: WorkflowChild,
   items: readonly JsonValue[],
   concurrency: number,
+  options: WorkflowMapOptions | undefined,
 ): NodeResult {
-  return {
+  const result: NodeResult = {
     type: 'map',
     ...childRef(child),
     items,
     concurrency: resolveGraphConcurrency(concurrency),
   }
+
+  return options?.onItemFailure === undefined
+    ? result
+    : { ...result, onItemFailure: options.onItemFailure }
 }
 
 /** Builds the helpers a node's `run` uses to describe durable work. */
 export function nodeResultBuilders(): Pick<
   WorkflowNodeContext,
-  'spawn' | 'sleep' | 'effects' | 'map' | 'fanout' | 'loop'
+  'spawn' | 'sleep' | 'effects' | 'map' | 'fanout' | 'loop' | 'poll'
 > {
   return {
     spawn: (child, input, options) =>
@@ -262,15 +369,26 @@ export function nodeResultBuilders(): Pick<
         : { type: 'spawn', ...childRef(child), input, execution: options.execution },
     sleep: (ms) => ({ type: 'sleep', ms }),
     effects: (effects) => ({ type: 'effects', effects }),
-    map: (child, items) => iterations(child, items, 1),
-    fanout: (child, items, concurrency = DEFAULT_GRAPH_CONCURRENCY) =>
-      iterations(child, items, concurrency),
+    map: (child, items, options) => iterations(child, items, 1, options),
+    fanout: (child, items, concurrency = DEFAULT_GRAPH_CONCURRENCY, options) =>
+      iterations(child, items, concurrency, options),
     loop: (child, input, { maxIterations }) => {
       if (!Number.isInteger(maxIterations) || maxIterations < 0) {
         throw new Error('loop maxIterations must be a non-negative integer')
       }
 
       return { type: 'loop', ...childRef(child), input, maxIterations }
+    },
+    poll: ({ intervalMs, timeoutMs }) => {
+      if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
+        throw new Error('poll intervalMs must be a positive number of milliseconds')
+      }
+
+      if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+        throw new Error('poll timeoutMs must be a non-negative number of milliseconds')
+      }
+
+      return { type: 'poll', intervalMs, timeoutMs }
     },
   }
 }

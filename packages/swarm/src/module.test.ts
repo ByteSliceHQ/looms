@@ -617,7 +617,7 @@ describe('swarm module', () => {
 
       expect(first?.prompt).not.toContain('ended before it finished')
       expect(second?.prompt).toContain('ended before it finished')
-      expect(second?.prompt).toContain('Max turns exceeded')
+      expect(second?.prompt).toContain('stopped after 2 turns without finishing')
       expect(second?.events.map((event) => event.message?.text)).toEqual(['count the stock'])
 
       // Nothing new reaches the board, so the member out of retries is left alone.
@@ -628,7 +628,7 @@ describe('swarm module', () => {
 
       expect(view.members.slow?.activations).toBe(2)
       expect(view.members.stuck?.activations).toBe(2)
-      expect(view.members.stuck?.lastError).toContain('Max turns exceeded')
+      expect(view.members.stuck?.lastError).toContain('without finishing: its limit is maxTurns')
 
       // Something new wakes it as before, with its retries to spend again.
       await board.post({ by: 'dana', channel: 'inbox', text: 'count it again' })

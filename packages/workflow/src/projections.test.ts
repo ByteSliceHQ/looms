@@ -34,6 +34,23 @@ describe('workflow projections with Effect schemas', () => {
         type: 'workflow.node.skipped',
         payload: { nodeId: 'step_3' },
       }),
+      createEvent('run_wf_1', {
+        type: 'workflow.node.started',
+        payload: { nodeId: 'step_4' },
+      }),
+      createEvent('run_wf_1', {
+        type: 'workflow.poll.requested',
+        payload: {
+          nodeId: 'step_4',
+          attempt: 1,
+          waitId: 'w',
+          wakeAt: 20,
+          checks: 1,
+          firstAt: 10,
+          lastAt: 10,
+          deadlineAt: 100,
+        },
+      }),
     ])
 
     const result = project(nodes, events)
@@ -50,10 +67,18 @@ describe('workflow projections with Effect schemas', () => {
       error: 'boom',
     })
 
-    expect(result.nodes.step_3).toEqual({
+    expect(result.nodes.step_3).toMatchObject({
       status: 'skipped',
       result: null,
       error: null,
+    })
+
+    expect(result.nodes.step_4).toEqual({
+      status: 'running',
+      result: null,
+      error: null,
+      waiting: true,
+      poll: { checks: 1, firstAt: 10, lastAt: 10, deadlineAt: 100 },
     })
   })
 })
