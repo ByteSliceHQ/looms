@@ -63,6 +63,40 @@ wait({
         <code>approval.decided</code>. See <Link to="/docs/modules">Modules</Link> and{' '}
         <Link to="/docs/examples">Examples</Link>.
       </p>
+      <h3 id="race">Waiting with a deadline</h3>
+      <p>
+        To wait for an outside event with a timeout, register an event wait and a timer wait that
+        share a <code>raceId</code> in their tags. The first to arrive wins and the other is
+        dropped. Put an <code>error</code> on the timer&apos;s tag and a workflow node waiting on
+        the pair fails with it when the deadline wins. <code>gate</code> in the approval module
+        races a decision against a timeout this way.
+      </p>
+      <CodeBlock lang="ts">{`ctx.effects([
+  wait({ waitId: 'done', on: { type: 'export.finished', match: { exportId } }, tag: { raceId: exportId } }),
+  wait({ waitId: 'late', on: { timerAt: deadline }, tag: { raceId: exportId, error: 'The export took too long' } }),
+])`}</CodeBlock>
+      <h3 id="poll">Polling in one run</h3>
+      <p>
+        When nothing outside can send an event, a workflow node checks for itself: it returns{' '}
+        <code>ctx.poll({'{ intervalMs, timeoutMs }'})</code> and Looms runs it again after{' '}
+        <code>intervalMs</code> on a durable timer, in the same run, until it returns a value. Each
+        re-run reads <code>ctx.polling</code>: how many checks came before, when the first and the
+        latest ran, and the deadline. The check at the deadline sees <code>expired: true</code> and
+        returns its final value; asking to poll again then fails the node. The node&apos;s state
+        keeps only the first and latest check and a count, and the log gains a few events per check,
+        never a run.
+      </p>
+      <CodeBlock lang="ts">{`{
+  id: 'await-export',
+  run: async (ctx) => {
+    const status = await exports.status(ctx.input.exportId)
+
+    if (status.done) return status
+    if (ctx.polling?.expired) return { ...status, gaveUp: true }
+
+    return ctx.poll({ intervalMs: 5_000, timeoutMs: 10 * 60_000 })
+  },
+}`}</CodeBlock>
 
       <h2 id="wake">
         Wake

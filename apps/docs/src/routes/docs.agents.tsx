@@ -213,11 +213,13 @@ await looms.signal(runId, [
         <code>maxTurns</code> defaults to 20 and counts model turns. An agent that runs one task
         counts every turn of its thread. A conversational agent counts from its latest user message
         or steer, so the limit bounds the turns spent on one reply and a long conversation does not
-        run out. Exceeding the limit fails a one-task agent's thread with{' '}
-        <code>Max turns exceeded</code>; a conversational agent instead ends the exchange with a{' '}
-        <code>failed</code> reply carrying that error and waits for the next message. The{' '}
-        <code>turn</code> that <code>stopWhen</code> receives counts the same way, so{' '}
-        <code>stepCountIs(8)</code> on a conversational agent allows eight steps per message.
+        run out. Reaching the limit fails a one-task agent's thread with an error that says it
+        stopped after that many turns without finishing and names the limit (
+        <code>The agent stopped after 20 turns without finishing: its limit is maxTurns: 20</code>);
+        a conversational agent instead ends the exchange with a <code>failed</code> reply that says
+        the same for the message and waits for the next one. The <code>turn</code> that{' '}
+        <code>stopWhen</code> receives counts the same way, so <code>stepCountIs(8)</code> on a
+        conversational agent allows eight steps per message.
       </p>
       <p>
         A model call that fails for a transient reason is made again within the turn, by{' '}
