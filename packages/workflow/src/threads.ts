@@ -630,9 +630,22 @@ function parked(state: WorkflowState, nodeId: string): WorkflowState['nodes'] {
   return node === undefined ? state.nodes : { ...state.nodes, [nodeId]: { ...node, waiting: true } }
 }
 
+/**
+ * Whether a node's outcome is decided and its `workflow.node.finished` is queued but not yet in the
+ * log. The node still reads as running until that event lands, but nothing may settle it again.
+ */
+function settling(state: WorkflowState, nodeId: string): boolean {
+  return state.pendingEmits.some((item) => item.id === `finished_${nodeId}`)
+}
+
 function isCurrentAttempt(state: WorkflowState, nodeId: string, attempt: JsonValue | undefined) {
   const node = state.nodes[nodeId]
-  return node?.status === 'running' && (attempt === undefined || attempt === node.attempts)
+
+  return (
+    node?.status === 'running' &&
+    (attempt === undefined || attempt === node.attempts) &&
+    !settling(state, nodeId)
+  )
 }
 
 export const workflowThread = workflowModule.thread({
@@ -813,7 +826,7 @@ export const workflowThread = workflowModule.thread({
       case 'workflow.sleep.requested': {
         const { waitId, wakeAt, nodeId } = event.payload
 
-        if (!waitId || !Predicate.isNumber(wakeAt) || !nodeId) {
+        if (!waitId || !Predicate.isNumber(wakeAt) || !nodeId || settling(state, nodeId)) {
           return state
         }
 
@@ -854,7 +867,7 @@ export const workflowThread = workflowModule.thread({
         const { nodeId, effects: rawEffects } = event.payload
         const effects: readonly RuntimeEffect[] = Array.isArray(rawEffects) ? rawEffects : []
 
-        if (!nodeId) {
+        if (!nodeId || settling(state, nodeId)) {
           return state
         }
 
@@ -904,22 +917,12 @@ export const workflowThread = workflowModule.thread({
         }
 
         const message = `Node ${nodeId} failed: ${error}`
-        const attempts = state.nodes[nodeId]?.attempts
-        const failure = stepFailure(nodeId, attempts ?? 1, error)
+        const failure = stepFailure(nodeId, state.nodes[nodeId]?.attempts ?? 1, error)
 
-        return {
-          ...finishNode(stopNode(state, nodeId, ctx), nodeId, null, message, ctx, null, failure),
-          nodes: {
-            ...state.nodes,
-            [nodeId]: {
-              status: 'failed',
-              result: null,
-              error: message,
-              attempts,
-              failure,
-            } satisfies NodeState,
-          },
-        }
+        // The node is failed by the `workflow.node.finished` this queues, not here. A failure
+        // policy that read the failure before that event landed would act first (skip, fall back
+        // or retry), and the late event would then fail the node again over what it did.
+        return finishNode(stopNode(state, nodeId, ctx), nodeId, null, message, ctx, null, failure)
       }
 
       case 'runtime.wait.satisfied': {
