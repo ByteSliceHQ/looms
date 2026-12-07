@@ -271,3 +271,146 @@ describe('conversational agent turns', () => {
     await looms.stop()
   })
 })
+
+/** `promise`, or a failure naming `label` when it has not settled within `timeoutMs`. */
+async function within<T>(promise: Promise<T>, label: string, timeoutMs = 2_000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} did not come to rest`)), timeoutMs)
+  })
+
+  try {
+    return await Promise.race([promise, timeout])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** A conversational agent that has answered `q1`, with helpers to stop its turns. */
+async function startChat() {
+  const chat = defineAgent({ name: 'stop-chat', instructions: 'x', conversational: true })
+  const { llm, probe } = streamingLlm()
+  const looms = createLooms({ modules: [agent({ definitions: [chat], llm })] })
+  const { runId, threadId } = await looms.start(chat, 'q1')
+
+  /** Send `messages` while the model is answering, then stop that turn. */
+  async function stopWhileAnswering(messages: { id?: string; content: string }[]) {
+    const calls = probe.streaming
+
+    for (const message of messages) {
+      looms.signal(runId, [userMessage(message)]).catch(() => {})
+    }
+
+    await waitFor(() => probe.streaming === calls + 1)
+    await within(looms.signal(runId, [stopAgentTurn({ threadId })]), 'the stop')
+    await waitFor(() => probe.settled === calls + 1)
+  }
+
+  /** The replies after the one that answered `q1`. */
+  async function replies() {
+    const all = (await looms.getEvents(runId)).filter((event) => event.type === 'agent.reply')
+    return all.slice(1)
+  }
+
+  /** Whether the run's log stays the same length for a while: nothing is still emitting. */
+  async function atRest() {
+    const before = (await looms.getEvents(runId)).length
+    await Bun.sleep(100)
+    return (await looms.getEvents(runId)).length === before
+  }
+
+  return { looms, runId, probe, stopWhileAnswering, replies, atRest }
+}
+
+describe('stopping a turn that owes a reply', () => {
+  test('the stopped reply is emitted once, and the next message is answered', async () => {
+    const { looms, runId, stopWhileAnswering, replies, atRest } = await startChat()
+
+    try {
+      await stopWhileAnswering([{ id: 'm1', content: 'q2' }])
+
+      const answered = await within(
+        looms.signal(runId, [userMessage({ id: 'm2', content: 'q3' })]),
+        'the message after the stop',
+      )
+
+      expect(answered.status).toBe('running')
+      expect(await atRest()).toBe(true)
+
+      expect((await replies()).map((event) => event.payload)).toMatchObject([
+        { status: 'stopped', answered: ['m1'], replyTo: 'm1' },
+        {
+          status: 'answered',
+          answered: ['m2'],
+          replyTo: 'm2',
+          text: 'one two three four five six',
+        },
+      ])
+    } finally {
+      await looms.stop()
+    }
+  })
+
+  test('a stop with nothing waiting for a reply emits no reply', async () => {
+    const { looms, runId, stopWhileAnswering, replies, atRest } = await startChat()
+
+    try {
+      await stopWhileAnswering([{ content: 'q2' }])
+      await within(looms.signal(runId, [userMessage({ id: 'm2', content: 'q3' })]), 'the message')
+      expect(await atRest()).toBe(true)
+
+      expect((await replies()).map((event) => event.payload)).toMatchObject([
+        { status: 'answered', answered: ['m2'] },
+      ])
+    } finally {
+      await looms.stop()
+    }
+  })
+
+  test('one stopped reply answers every message that was waiting', async () => {
+    const { looms, runId, stopWhileAnswering, replies, atRest } = await startChat()
+
+    try {
+      await stopWhileAnswering([
+        { id: 'm1', content: 'q2' },
+        { id: 'm2', content: 'q3' },
+      ])
+
+      await within(looms.signal(runId, [userMessage({ id: 'm3', content: 'q4' })]), 'the message')
+      expect(await atRest()).toBe(true)
+
+      expect((await replies()).map((event) => event.payload)).toMatchObject([
+        { status: 'stopped', answered: ['m1', 'm2'], replyTo: 'm2' },
+        { status: 'answered', answered: ['m3'] },
+      ])
+    } finally {
+      await looms.stop()
+    }
+  })
+
+  test('a second stop after a message gets its own reply, once', async () => {
+    const { looms, runId, stopWhileAnswering, replies, atRest } = await startChat()
+
+    try {
+      await stopWhileAnswering([{ id: 'm1', content: 'q2' }])
+      await stopWhileAnswering([{ id: 'm2', content: 'q3' }])
+
+      const after = await within(
+        looms.signal(runId, [userMessage({ id: 'm3', content: 'q4' })]),
+        'the message after two stops',
+      )
+
+      expect(after.status).toBe('running')
+      expect(await atRest()).toBe(true)
+
+      expect((await replies()).map((event) => event.payload)).toMatchObject([
+        { status: 'stopped', answered: ['m1'] },
+        { status: 'stopped', answered: ['m2'] },
+        { status: 'answered', answered: ['m3'] },
+      ])
+    } finally {
+      await looms.stop()
+    }
+  })
+})
