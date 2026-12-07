@@ -6,7 +6,9 @@ import {
   defineAgent,
   defineInbox,
   defineTool,
+  LlmCallError,
   sendInboxMessage,
+  steer,
   stepCountIs,
   stopAgentTurn,
   userMessage,
@@ -409,6 +411,131 @@ describe('stopping a turn that owes a reply', () => {
         { status: 'stopped', answered: ['m2'] },
         { status: 'answered', answered: ['m3'] },
       ])
+    } finally {
+      await looms.stop()
+    }
+  })
+})
+
+/**
+ * Why a model provider refuses `messages`, or null when it takes them. The Anthropic and OpenAI
+ * APIs both answer 400 to a conversation in which a tool call is not answered by a tool result
+ * directly after it, before any other message.
+ */
+function providerRefusal(messages: readonly Message[]): string | null {
+  for (const [index, line] of messages.entries()) {
+    const calls = line.role === 'assistant' ? (line.toolCalls ?? []) : []
+    const answered = new Set<string>()
+
+    for (const next of messages.slice(index + 1)) {
+      if (next.role !== 'tool') {
+        break
+      }
+
+      answered.add(next.toolCallId ?? '')
+    }
+
+    const unanswered = calls.filter((call) => !answered.has(call.id))
+
+    if (unanswered.length > 0) {
+      return `messages.${index}: tool calls with no result directly after them: ${unanswered.map((call) => call.id).join(', ')}`
+    }
+  }
+
+  return null
+}
+
+describe('stopping a turn that waits on a tool', () => {
+  test('a message that came while the tool ran is answered after the stop', async () => {
+    const running = { tools: 0 }
+
+    // A tool that runs until its call is abandoned, as a long shell command does.
+    const slow = defineTool({
+      name: 'slow',
+      description: 'runs until stopped',
+      handler: async (_input: Record<string, never>, ctx) => {
+        running.tools += 1
+
+        await new Promise<void>((resolve) => {
+          ctx.signal?.addEventListener('abort', () => resolve(), { once: true })
+          setTimeout(resolve, 2_000)
+        })
+
+        return {}
+      },
+    })
+
+    const calls: Message[][] = []
+    const refused: string[] = []
+
+    const llm = {
+      async complete(args: { messages: readonly Message[] }) {
+        const said = args.messages.filter((line) => line.role !== 'system')
+        const refusal = providerRefusal(said)
+
+        calls.push(said)
+
+        if (refusal !== null) {
+          refused.push(refusal)
+
+          throw new LlmCallError(refusal, { retryable: false, status: 400 })
+        }
+
+        if (calls.length === 1) {
+          const call = { id: 'call-slow', name: 'slow', arguments: {} }
+
+          return {
+            message: { role: 'assistant' as const, content: '', toolCalls: [call] },
+            toolCalls: [call],
+          }
+        }
+
+        return { message: { role: 'assistant' as const, content: 'answered' }, done: true }
+      },
+    }
+
+    const chat = defineAgent({
+      name: 'tool-chat',
+      instructions: 'x',
+      conversational: true,
+      tools: [slow],
+    })
+
+    const looms = createLooms({ modules: [agent({ definitions: [chat], llm })] })
+
+    try {
+      const runId = 'run_tool_stop'
+      const threadId = 'thr_tool_stop'
+
+      await looms.launch(chat, 'q1', { runId, threadId })
+      await waitFor(() => running.tools === 1)
+
+      // Asked something more while the tool runs: it waits for the turn after the tool.
+      await looms.signal(runId, [steer({ content: 'q2', interrupt: false })], { wake: 'schedule' })
+      await waitFor(() => calls.length === 1)
+      await within(looms.signal(runId, [stopAgentTurn({ threadId })]), 'the stop')
+
+      await within(
+        looms.signal(runId, [userMessage({ id: 'm3', content: 'q3' })]),
+        'the message after the stop',
+      )
+
+      await waitFor(() => calls.length === 2)
+
+      expect(refused).toEqual([])
+
+      // The stopped call's result sits directly after the call, ahead of what came while it ran.
+      expect(calls[1]?.map((line) => [line.role, line.content])).toEqual([
+        ['user', 'q1'],
+        ['assistant', ''],
+        ['tool', 'Stopped before the tool returned a result.'],
+        ['user', 'q2'],
+        ['user', 'q3'],
+      ])
+
+      const replies = (await looms.getEvents(runId)).filter((event) => event.type === 'agent.reply')
+
+      expect(replies.at(-1)?.payload).toMatchObject({ status: 'answered', text: 'answered' })
     } finally {
       await looms.stop()
     }
