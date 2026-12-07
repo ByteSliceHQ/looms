@@ -8,6 +8,14 @@ import { defineAgent } from './definitions'
 import { agent } from './module'
 import { steer, stopAgentTurn } from './signals'
 
+/** The outstanding effects that emit an `agent.reply`. */
+function replyEmits(state: ReturnType<typeof foldRun>) {
+  return state.outstandingEffects.filter(
+    (item) =>
+      item.effect.type === 'runtime.emit' && JSON.stringify(item.effect).includes('"agent.reply"'),
+  )
+}
+
 describe('@looms/agent module', () => {
   test('started thread requests callLLM', () => {
     const registry = composeModules([agent()])
@@ -559,5 +567,64 @@ describe('@looms/agent module', () => {
     ])
 
     expect(threadState.needsLlmCall).toBe(true)
+  })
+
+  test('the reply a stopped turn owes is emitted until it lands, then no more', () => {
+    const registry = composeModules([agent()])
+    const runId = 'run_stop'
+    const threadId = 'thr_stop'
+
+    const event = (seq: number, input: Omit<Parameters<typeof createEvent>[1], 'threadId'>) => ({
+      ...createEvent(runId, { ...input, threadId }),
+      seq,
+    })
+
+    const started = event(1, {
+      type: 'runtime.thread.started',
+      payload: {
+        threadId,
+        kind: 'agent',
+        definitionName: 'chat',
+        input: 'hi',
+        parentThreadId: null,
+      },
+      origin: { type: 'system' },
+    })
+
+    const received = event(2, {
+      type: 'agent.message.received',
+      payload: { message: { role: 'user', content: 'and then?' }, messageId: 'm1' },
+      origin: { type: 'external' },
+    })
+
+    const stopped = event(3, {
+      type: 'agent.turn.stopped',
+      payload: {},
+      origin: { type: 'external' },
+    })
+
+    const owed = foldRun([started, received, stopped], registry)
+    const [emitted] = replyEmits(owed)
+
+    expect(emitted?.effect).toMatchObject({
+      event: { type: 'agent.reply', payload: { status: 'stopped', answered: ['m1'] } },
+    })
+
+    const reply = event(4, {
+      type: 'agent.reply',
+      payload: { turn: 0, status: 'stopped', text: '', answered: ['m1'], replyTo: 'm1' },
+      origin: { type: 'thread', threadId },
+    })
+
+    const next = event(5, {
+      type: 'agent.message.received',
+      payload: { message: { role: 'user', content: 'again' }, messageId: 'm2' },
+      origin: { type: 'external' },
+    })
+
+    const settled = foldRun([started, received, stopped, reply, next], registry)
+
+    expect(replyEmits(settled)).toEqual([])
+    expect(settled.outstandingEffects.map((item) => item.effect.type)).toEqual(['agent.callLLM'])
   })
 })

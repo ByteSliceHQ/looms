@@ -62,6 +62,11 @@ function wakeIfIdle(state: Pick<AgentState, 'pendingToolCalls'>): boolean {
 /** The tag of the launch a tool call's run starts under: this, then the call's id. */
 const LAUNCH_TAG = 'launch_'
 
+/** The `pendingEmits` id of the reply a stopped turn owes; `agent.reply` clears it. */
+function stoppedReplyId(turn: number): string {
+  return `reply_stopped_${turn}`
+}
+
 /** `ids` plus `id`, when there is one and it is not already there. */
 function awaiting(ids: readonly string[] | undefined, id: string | undefined): string[] {
   const held = ids ?? []
@@ -241,6 +246,10 @@ export const agentThread = agentModule.thread<AgentState>({
           ...state,
           closesAt: event.payload.closesAt,
           awaitingReply: (state.awaitingReply ?? []).filter((id) => !answered.includes(id)),
+          // A stopped turn's reply is emitted from `pendingEmits`; once it lands it is sent.
+          pendingEmits: state.pendingEmits.filter(
+            (item) => item.id !== stoppedReplyId(event.payload.turn),
+          ),
         }
       }
 
@@ -386,7 +395,7 @@ export const agentThread = agentModule.thread<AgentState>({
           ...abandoned,
           pendingEmits: [
             {
-              id: `reply_stopped_${state.turn}`,
+              id: stoppedReplyId(state.turn),
               event: { type: 'agent.reply', payload, threadId: ctx.threadId },
             },
           ],
