@@ -1,5 +1,11 @@
 # @swirls/looms
 
+## 0.36.0
+
+### Minor Changes
+
+- 2f4058f: Add `'revise'` approval outcome and `'revised'` projection status so approval workflows can steer iterative revision loops in addition to approving or rejecting.
+
 ## 0.35.3
 
 ### Patch Changes
