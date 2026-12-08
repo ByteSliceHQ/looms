@@ -14,7 +14,7 @@ export function ApprovalsView({ runId }: { runId: string }) {
     return <p className="text-muted-foreground text-xs">No approvals requested.</p>
   }
 
-  function decide(approvalId: string, outcome: 'approve' | 'reject') {
+  function decide(approvalId: string, outcome: 'approve' | 'revise' | 'reject') {
     void client.signal(runId, [decision({ approvalId, choice: outcome })])
   }
 
@@ -32,6 +32,9 @@ export function ApprovalsView({ runId }: { runId: string }) {
             <div className="mt-2 flex gap-1.5">
               <Button size="xs" onClick={() => decide(item.approvalId, 'approve')}>
                 Approve
+              </Button>
+              <Button size="xs" variant="outline" onClick={() => decide(item.approvalId, 'revise')}>
+                Revise
               </Button>
               <Button size="xs" variant="outline" onClick={() => decide(item.approvalId, 'reject')}>
                 Reject
