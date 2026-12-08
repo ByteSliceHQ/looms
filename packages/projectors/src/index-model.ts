@@ -177,7 +177,12 @@ export function indexOpsFor(event: EventEnvelope): IndexOp[] {
           type: 'upsertReview',
           runId,
           reviewId: readString(payload, 'approvalId') ?? 'unknown',
-          status: payload.outcome === 'reject' ? 'rejected' : 'approved',
+          status:
+            payload.outcome === 'reject'
+              ? 'rejected'
+              : payload.outcome === 'revise'
+                ? 'revised'
+                : 'approved',
           title: 'Approval',
           updatedAt: event.ts,
         },

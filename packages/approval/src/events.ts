@@ -2,10 +2,17 @@ import { Schema } from 'effect'
 
 import { defineEventCatalog } from '@looms/core'
 
+export const ApprovalOutcomeSchema = Schema.Union([
+  Schema.Literal('approve'),
+  Schema.Literal('revise'),
+  Schema.Literal('reject'),
+])
+export type ApprovalOutcome = Schema.Schema.Type<typeof ApprovalOutcomeSchema>
+
 export const ApprovalActionSchema = Schema.Struct({
   id: Schema.String,
   label: Schema.String,
-  outcome: Schema.Union([Schema.Literal('approve'), Schema.Literal('reject')]),
+  outcome: ApprovalOutcomeSchema,
 })
 export type ApprovalAction = Schema.Schema.Type<typeof ApprovalActionSchema>
 
@@ -21,7 +28,7 @@ export type ApprovalRequested = Schema.Schema.Type<typeof ApprovalRequestedPaylo
 export const ApprovalDecidedPayloadSchema = Schema.Struct({
   approvalId: Schema.String,
   actionId: Schema.String,
-  outcome: Schema.Union([Schema.Literal('approve'), Schema.Literal('reject')]),
+  outcome: ApprovalOutcomeSchema,
   payload: Schema.optional(Schema.Json),
 })
 export type ApprovalDecided = Schema.Schema.Type<typeof ApprovalDecidedPayloadSchema>

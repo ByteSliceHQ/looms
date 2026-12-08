@@ -12,6 +12,7 @@ function statusKind(status: string): StatusKind {
     case 'waiting':
     case 'blocked':
     case 'paused':
+    case 'revised':
     case 'stopping':
       return 'waiting'
     case 'completed':

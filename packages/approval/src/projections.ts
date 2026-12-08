@@ -9,6 +9,7 @@ export const PendingApprovalSchema = Schema.Struct({
   status: Schema.Union([
     Schema.Literal('pending'),
     Schema.Literal('approved'),
+    Schema.Literal('revised'),
     Schema.Literal('rejected'),
     Schema.Literal('timed_out'),
   ]),
@@ -46,7 +47,10 @@ export const pendingApprovals = approvalModule.projection({
 
       case 'approval.decided': {
         const { approvalId, outcome } = event.payload
-        const status = outcome === 'reject' ? 'rejected' : 'approved'
+
+        const status =
+          outcome === 'reject' ? 'rejected' : outcome === 'revise' ? 'revised' : 'approved'
+
         return {
           items: state.items.map((item) =>
             item.approvalId === approvalId && item.status === 'pending'

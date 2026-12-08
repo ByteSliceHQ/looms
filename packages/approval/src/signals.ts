@@ -2,20 +2,18 @@ import { Schema } from 'effect'
 
 import { isJsonString, type JsonValue } from '@looms/core'
 
-import type { ApprovalDecided } from './events'
+import { ApprovalOutcomeSchema, type ApprovalDecided, type ApprovalOutcome } from './events'
 import { approvalModule } from './scope'
 
 export type ApprovalChoice =
-  | 'approve'
-  | 'reject'
-  | { actionId: string; outcome: 'approve' | 'reject'; payload?: JsonValue }
+  | ApprovalOutcome
+  | { actionId: string; outcome: ApprovalOutcome; payload?: JsonValue }
 
 const ApprovalChoiceSchema = Schema.Union([
-  Schema.Literal('approve'),
-  Schema.Literal('reject'),
+  ApprovalOutcomeSchema,
   Schema.Struct({
     actionId: Schema.String,
-    outcome: Schema.Union([Schema.Literal('approve'), Schema.Literal('reject')]),
+    outcome: ApprovalOutcomeSchema,
     payload: Schema.optional(Schema.Json),
   }),
 ])
