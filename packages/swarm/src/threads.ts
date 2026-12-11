@@ -9,11 +9,19 @@ import {
   type ThreadDefinition,
 } from '@looms/core'
 
-import { BoardEventSchema, channelMatches, type BoardEvent } from './board'
+import {
+  BoardEventSchema,
+  ChannelConfigSchema,
+  channelMatches,
+  resolveChannelConfig,
+  type BoardEvent,
+  type ChannelConfig,
+} from './board'
 import {
   DEFAULT_ACTIVATION_RETRIES,
   SwarmMemberConfigSchema,
   SwarmStartSchema,
+  swarmChannelsError,
   swarmMembersError,
   swarmPollIntervalError,
   toMemberConfig,
@@ -71,6 +79,8 @@ export const SwarmStateSchema = Schema.Struct({
   nextPullAt: Schema.NullOr(Schema.Finite),
   dirty: Schema.Boolean,
   roster: Schema.Record(Schema.String, SwarmMemberConfigSchema),
+  /** Optional channel physics configuration. Absent on snapshots created before channel physics. */
+  channels: Schema.optional(Schema.Array(ChannelConfigSchema)),
   instructions: Schema.NullOr(Schema.String),
   pollIntervalMs: Schema.NullOr(Schema.Finite),
   revision: Schema.NullOr(Schema.String),
@@ -101,6 +111,8 @@ export interface SwarmState {
   readonly dirty: boolean
   /** Active member roster snapshotted into state so replay is independent of definition edits. */
   readonly roster: { readonly [name: string]: SwarmMemberConfig }
+  /** Active channel physics configuration. */
+  readonly channels?: readonly ChannelConfig[]
   /** Active shared instructions included in every member's activation prompt. */
   readonly instructions: string | null
   /** Active poll interval, or null when the swarm only pulls on a nudge. */
@@ -136,21 +148,39 @@ function listens(member: SwarmMember, channel: string): boolean {
   return (member.channels ?? []).some((filter) => channelMatches(filter, channel))
 }
 
-/** Whether a board event should wake `member`. A member is never woken by its own writes. */
-export function concerns(member: SwarmMember, event: BoardEvent): boolean {
+/**
+ * Whether a board event should wake `member`. A member is never woken by its own writes.
+ * Respects channel physics (`threads`, `knowledge`, `human_only`, `log`), decoupled `wake`,
+ * silent events (`message.reacted`, `message.labeled`), and per-thread peer-hop caps.
+ */
+export function concerns(
+  member: SwarmMember,
+  event: BoardEvent,
+  channels?: readonly ChannelConfig[],
+): boolean {
   if (event.by === member.name) {
+    return false
+  }
+
+  if (
+    event.type === 'message.reacted' ||
+    event.type === 'message.labeled' ||
+    event.type === 'thread.status_changed'
+  ) {
     return false
   }
 
   const { message, task } = event
 
-  if (message && (event.type === 'message.posted' || event.type === 'task.created')) {
-    if (message.mentions.includes(member.name)) {
-      return true
-    }
-  }
-
   if (task) {
+    if (event.type === 'task.created' && message) {
+      const effectiveWake = message.wake ?? message.mentions
+
+      if (effectiveWake.includes(member.name)) {
+        return true
+      }
+    }
+
     const offered =
       task.state === 'ready' &&
       (event.type === 'task.created' ||
@@ -162,9 +192,87 @@ export function concerns(member: SwarmMember, event: BoardEvent): boolean {
     )
   }
 
-  return (
-    event.type === 'message.posted' && message !== undefined && listens(member, message.channel)
-  )
+  if (!message || (event.type !== 'message.posted' && event.type !== 'message.updated')) {
+    return false
+  }
+
+  const config = resolveChannelConfig(channels, message.channel)
+  const effectiveWake = message.wake ?? message.mentions
+  const byKind = message.byKind ?? 'person'
+
+  if (config.mode === 'log') {
+    return false
+  }
+
+  if (config.mode === 'knowledge') {
+    if (byKind !== 'person') {
+      return false
+    }
+
+    return (
+      effectiveWake.includes(member.name) ||
+      (config.wakeOnHumanWrite && listens(member, message.channel))
+    )
+  }
+
+  if (config.mode === 'human_only') {
+    if (byKind !== 'person') {
+      return false
+    }
+
+    if (effectiveWake.includes(member.name)) {
+      return true
+    }
+
+    if (message.re !== null) {
+      if (event.threadAuthor && event.threadAuthor !== message.by) {
+        return event.threadAuthor === member.name || event.lastMemberBy === member.name
+      }
+
+      if (event.lastMemberBy) {
+        return event.lastMemberBy === member.name
+      }
+    }
+
+    return listens(member, message.channel)
+  }
+
+  // `threads` mode
+  if (event.type === 'message.updated') {
+    return false
+  }
+
+  if (message.re === null) {
+    return effectiveWake.includes(member.name) || listens(member, message.channel)
+  }
+
+  // Reply in a `threads` channel
+  if (byKind === 'member') {
+    if (
+      config.maxPeerHops > 0 &&
+      event.threadPeerHops !== undefined &&
+      event.threadPeerHops >= config.maxPeerHops
+    ) {
+      return false
+    }
+
+    return effectiveWake.includes(member.name)
+  }
+
+  // Person or system reply in a `threads` channel
+  if (effectiveWake.length > 0) {
+    return effectiveWake.includes(member.name)
+  }
+
+  if (event.lastMemberBy) {
+    return event.lastMemberBy === member.name
+  }
+
+  if (event.threadAuthor && event.threadAuthor !== message.by) {
+    return event.threadAuthor === member.name || listens(member, message.channel)
+  }
+
+  return listens(member, message.channel)
 }
 
 function buildRoster(members: readonly SwarmMember[]): SwarmState['roster'] {
@@ -197,7 +305,7 @@ function hasRosterExpansion(previous: SwarmState['roster'], next: SwarmState['ro
 
 function deliver(state: SwarmState, events: readonly BoardEvent[]): SwarmState['members'] {
   const woken = Object.values(state.roster).flatMap((member) => {
-    const concerning = events.filter((event) => concerns(member, event))
+    const concerning = events.filter((event) => concerns(member, event, state.channels))
 
     if (concerning.length === 0) {
       return []
@@ -387,7 +495,7 @@ export function createSwarmThread(
       const start = Option.getOrUndefined(decodeStart(ctx.input))
       const config = start && start !== null ? start : {}
 
-      return {
+      const base: SwarmState = {
         generation: 1,
         definitionName: ctx.definitionName,
         definitionVersion: ctx.definitionVersion,
@@ -408,6 +516,10 @@ export function createSwarmThread(
         invalid: definition ? null : unknownDefinition(ctx.definitionName, ctx.definitionVersion),
         halted: false,
       }
+
+      return definition?.channels !== undefined
+        ? { ...base, channels: [...definition.channels] }
+        : base
     },
     step(state, event, ctx) {
       switch (event.type) {
@@ -595,12 +707,16 @@ export function createSwarmThread(
 
           if (
             swarmMembersError(event.payload.members) !== null ||
+            swarmChannelsError(event.payload.channels) !== null ||
             swarmPollIntervalError(event.payload.pollIntervalMs) !== null
           ) {
             return state
           }
 
           const nextRoster = buildRoster(event.payload.members)
+
+          const nextChannels =
+            event.payload.channels === undefined ? state.channels : [...event.payload.channels]
 
           const nextInstructions =
             event.payload.instructions === undefined
@@ -635,6 +751,10 @@ export function createSwarmThread(
             pollIntervalMs: nextPollIntervalMs,
             revision: nextRevision,
             members: nextMembers,
+          }
+
+          if (nextChannels !== undefined) {
+            next = { ...next, channels: nextChannels }
           }
 
           if (!next.stopped && !next.paused) {
@@ -744,25 +864,29 @@ export function createSwarmThread(
                 : { name: other.name, description: other.description },
             )
 
+          const activateInput = {
+            ...definition,
+            board: state.board,
+            member: name,
+            activation: member.activations,
+            generation: state.generation,
+            events: member.batch,
+            retry:
+              member.failures > 0
+                ? { attempt: member.failures, error: member.lastError }
+                : undefined,
+            memberConfig,
+            others,
+            instructions: state.instructions,
+            swarmName: state.definitionName,
+          }
+
           effects.push(
             invoke(
               activateEffect,
-              {
-                ...definition,
-                board: state.board,
-                member: name,
-                activation: member.activations,
-                generation: state.generation,
-                events: member.batch,
-                retry:
-                  member.failures > 0
-                    ? { attempt: member.failures, error: member.lastError }
-                    : undefined,
-                memberConfig,
-                others,
-                instructions: state.instructions,
-                swarmName: state.definitionName,
-              },
+              state.channels !== undefined
+                ? { ...activateInput, channels: state.channels }
+                : activateInput,
               activationTag(state.generation, name, member.activations),
             ),
           )

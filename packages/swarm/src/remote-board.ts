@@ -4,28 +4,35 @@ import { AttachmentSchema } from '@looms/agent'
 import { JsonValueSchema, type JsonValue } from '@looms/core'
 
 import {
+  AuthorKindSchema,
   BoardError,
   BoardErrorCodeSchema,
   BoardEventSchema,
   BoardLabelsSchema,
   BoardMessageSchema,
   BoardTaskSchema,
+  ChannelConfigSchema,
   TaskClaimSchema,
   TaskStateSchema,
+  ThreadStatusSchema,
   type BoardErrorCode,
   type BoardMessage,
   type BoardTask,
+  type ChannelConfig,
   type ClaimInput,
   type CreateTaskInput,
   type EventQuery,
   type LabelInput,
   type MessageQuery,
   type PostInput,
+  type ReactInput,
   type RenewInput,
   type ReplyInput,
   type SettleInput,
   type TaskChangeInput,
   type TaskQuery,
+  type ThreadStatusInput,
+  type UpdateInput,
   type EventPage,
   type MessageBoard,
   type TaskClaim,
@@ -45,6 +52,8 @@ const Attachments = Schema.optional(Schema.Array(AttachmentSchema))
 const Labels = Schema.optional(BoardLabelsSchema)
 const Text = Schema.optional(Schema.String)
 const Count = Schema.optional(Schema.Finite)
+const ByKind = Schema.optional(AuthorKindSchema)
+const Wake = Schema.optional(Schema.Array(Schema.String))
 
 const TaskChangeSchema = Schema.Struct({ by: Schema.String, task: Schema.String, note: Text })
 
@@ -53,8 +62,12 @@ const calls = {
   post: {
     input: Schema.Struct({
       by: Schema.String,
+      byKind: ByKind,
       channel: Schema.String,
       text: Schema.String,
+      summary: Text,
+      slug: Text,
+      wake: Wake,
       labels: Labels,
       attachments: Attachments,
       key: Text,
@@ -64,13 +77,52 @@ const calls = {
   reply: {
     input: Schema.Struct({
       by: Schema.String,
+      byKind: ByKind,
       to: Schema.String,
       text: Schema.String,
+      wake: Wake,
       labels: Labels,
       attachments: Attachments,
       key: Text,
     }),
     output: BoardMessageSchema,
+  },
+  update: {
+    input: Schema.Struct({
+      by: Schema.String,
+      byKind: ByKind,
+      message: Schema.String,
+      text: Text,
+      summary: Schema.optional(Schema.NullOr(Schema.String)),
+      labels: Labels,
+      attachments: Attachments,
+      ifRevision: Count,
+    }),
+    output: BoardMessageSchema,
+  },
+  react: {
+    input: Schema.Struct({
+      by: Schema.String,
+      byKind: ByKind,
+      message: Schema.String,
+      reaction: Schema.String,
+      remove: Schema.optional(Schema.Boolean),
+    }),
+    output: BoardMessageSchema,
+  },
+  setThreadStatus: {
+    input: Schema.Struct({
+      by: Schema.String,
+      byKind: ByKind,
+      thread: Schema.String,
+      status: ThreadStatusSchema,
+      reason: Text,
+    }),
+    output: BoardMessageSchema,
+  },
+  channels: {
+    input: Schema.Struct({}),
+    output: Schema.Array(ChannelConfigSchema),
   },
   label: {
     input: Schema.Struct({
@@ -89,6 +141,9 @@ const calls = {
       thread: Text,
       by: Text,
       mentions: Text,
+      slug: Text,
+      threadStatus: Schema.optional(ThreadStatusSchema),
+      rootsOnly: Schema.optional(Schema.Boolean),
       labels: Labels,
       after: Text,
       limit: Count,
@@ -158,6 +213,9 @@ export type BoardMethod = keyof typeof calls
 export type BoardInput =
   | PostInput
   | ReplyInput
+  | UpdateInput
+  | ReactInput
+  | ThreadStatusInput
   | LabelInput
   | MessageQuery
   | CreateTaskInput
@@ -167,11 +225,13 @@ export type BoardInput =
   | SettleInput
   | TaskChangeInput
   | EventQuery
+  | Record<string, never>
 
 /** What a board call resolves with. */
 export type BoardValue =
   | BoardMessage
   | readonly BoardMessage[]
+  | readonly ChannelConfig[]
   | BoardTask
   | readonly BoardTask[]
   | TaskClaim
@@ -220,6 +280,37 @@ type BoardCallHandler = (board: MessageBoard, input: JsonValue) => Promise<Board
 const handlers = {
   post: (board, input) => board.post(parse('post', calls.post.input, input)),
   reply: (board, input) => board.reply(parse('reply', calls.reply.input, input)),
+  update: (board, input) => {
+    if (!board.update) {
+      throw new BoardError({
+        code: 'updates_not_allowed',
+        message: 'This board does not support in-place updates',
+      })
+    }
+
+    return board.update(parse('update', calls.update.input, input))
+  },
+  react: (board, input) => {
+    if (!board.react) {
+      throw new BoardError({
+        code: 'invalid_input',
+        message: 'This board does not support reactions',
+      })
+    }
+
+    return board.react(parse('react', calls.react.input, input))
+  },
+  setThreadStatus: (board, input) => {
+    if (!board.setThreadStatus) {
+      throw new BoardError({
+        code: 'invalid_input',
+        message: 'This board does not support thread status',
+      })
+    }
+
+    return board.setThreadStatus(parse('setThreadStatus', calls.setThreadStatus.input, input))
+  },
+  channels: (board) => (board.channels ? board.channels() : Promise.resolve([])),
   label: (board, input) => board.label(parse('label', calls.label.input, input)),
   messages: (board, input) => board.messages(parse('messages', calls.messages.input, input)),
   createTask: (board, input) =>
@@ -360,6 +451,10 @@ export function remoteBoard(options: RemoteBoardOptions): MessageBoard {
   return {
     post: (input) => call('post', input, calls.post.output),
     reply: (input) => call('reply', input, calls.reply.output),
+    update: (input) => call('update', input, calls.update.output),
+    react: (input) => call('react', input, calls.react.output),
+    setThreadStatus: (input) => call('setThreadStatus', input, calls.setThreadStatus.output),
+    channels: () => call('channels', {}, calls.channels.output),
     label: (input) => call('label', input, calls.label.output),
     messages: (query = {}) => call('messages', query, calls.messages.output),
     createTask: (input) => call('createTask', input, calls.createTask.output),

@@ -13,6 +13,51 @@ import type { RunAttributes, SecretContext } from '@looms/core'
 export const BoardLabelsSchema = Schema.Record(Schema.String, Schema.String)
 export type BoardLabels = Schema.Schema.Type<typeof BoardLabelsSchema>
 
+export const ChannelModeSchema = Schema.Union([
+  Schema.Literal('threads'),
+  Schema.Literal('knowledge'),
+  Schema.Literal('human_only'),
+  Schema.Literal('log'),
+])
+export type ChannelMode = Schema.Schema.Type<typeof ChannelModeSchema>
+
+export const AuthorKindSchema = Schema.Union([
+  Schema.Literal('member'),
+  Schema.Literal('person'),
+  Schema.Literal('system'),
+])
+export type AuthorKind = Schema.Schema.Type<typeof AuthorKindSchema>
+
+export const ThreadStatusSchema = Schema.Union([
+  Schema.Literal('open'),
+  Schema.Literal('waiting_on_human'),
+  Schema.Literal('resolved'),
+])
+export type ThreadStatus = Schema.Schema.Type<typeof ThreadStatusSchema>
+
+export const ChannelWritersSchema = Schema.Union([
+  Schema.Literal('any'),
+  Schema.Literal('human'),
+  Schema.Array(Schema.String),
+])
+export type ChannelWriters = Schema.Schema.Type<typeof ChannelWritersSchema>
+
+export const ChannelConfigSchema = Schema.Struct({
+  /** Exact channel name or subtree prefix ending in `/` (e.g. `facts`, `support/`). */
+  name: Schema.String,
+  mode: ChannelModeSchema,
+  description: Schema.optional(Schema.String),
+  maxPeerHops: Schema.optional(Schema.Finite),
+  maxWake: Schema.optional(Schema.Finite),
+  writers: Schema.optional(ChannelWritersSchema),
+  /** For `knowledge` channels: whether human edits wake channel subscribers (default `true`). */
+  wakeOnHumanWrite: Schema.optional(Schema.Boolean),
+})
+export type ChannelConfig = Schema.Schema.Type<typeof ChannelConfigSchema>
+
+export const BoardReactionsSchema = Schema.Record(Schema.String, Schema.Array(Schema.String))
+export type BoardReactions = Schema.Schema.Type<typeof BoardReactionsSchema>
+
 export const BoardMessageSchema = Schema.Struct({
   id: Schema.String,
   /** A path such as `support` or `support/billing`. The first post creates it. */
@@ -20,18 +65,38 @@ export const BoardMessageSchema = Schema.Struct({
   text: Schema.String,
   /** The member or person who wrote it. */
   by: Schema.String,
+  /** Who wrote the message: a swarm member, a person, or the system. */
+  byKind: Schema.optional(AuthorKindSchema),
   /** The root message of the thread, or null when this message is a root. */
   re: Schema.NullOr(Schema.String),
-  /** Names written as `@name` in `text`. */
+  /** Names written as `@name` in `text`. Used for display/search, not agent waking. */
   mentions: Schema.Array(Schema.String),
+  /** Explicit member names requested to wake. Decoupled from prose `mentions`. */
+  wake: Schema.optional(Schema.Array(Schema.String)),
+  /** Semantic document/topic slug, unique per `(channel, slug)` for root messages. */
+  slug: Schema.optional(Schema.NullOr(Schema.String)),
+  /** Short 1-line title or summary (especially for `knowledge` docs and UI cards). */
+  summary: Schema.optional(Schema.NullOr(Schema.String)),
   /** `key=value` state. Keys under `board.` belong to the board. */
   labels: BoardLabelsSchema,
+  /** Non-waking reactions: reaction token -> list of actor names. */
+  reactions: Schema.optional(BoardReactionsSchema),
+  /** Lifecycle status on thread roots (`null` on replies and non-thread modes). */
+  threadStatus: Schema.optional(Schema.NullOr(ThreadStatusSchema)),
+  threadStatusReason: Schema.optional(Schema.NullOr(Schema.String)),
+  /** Consecutive `member` writes in this thread since the last `person`/`system` write. */
+  peerHops: Schema.optional(Schema.Finite),
+  /** Optimistic concurrency revision (starts at 1, incremented on `update`/upsert). */
+  revision: Schema.optional(Schema.Finite),
   /**
    * Files that travel with the message: screenshots, recordings, documents. The board holds
    * these references and never the bytes, which stay wherever the application stored them.
    */
   attachments: Schema.Array(AttachmentSchema),
   createdAt: Schema.Finite,
+  updatedAt: Schema.optional(Schema.Finite),
+  updatedBy: Schema.optional(Schema.NullOr(Schema.String)),
+  updatedByKind: Schema.optional(Schema.NullOr(AuthorKindSchema)),
 })
 export type BoardMessage = Schema.Schema.Type<typeof BoardMessageSchema>
 
@@ -80,7 +145,10 @@ export type TaskClaim = Schema.Schema.Type<typeof TaskClaimSchema>
 
 export const BoardEventTypeSchema = Schema.Union([
   Schema.Literal('message.posted'),
+  Schema.Literal('message.updated'),
   Schema.Literal('message.labeled'),
+  Schema.Literal('message.reacted'),
+  Schema.Literal('thread.status_changed'),
   Schema.Literal('task.created'),
   /** A waiting task's prerequisites completed, or a claim was released or expired. */
   Schema.Literal('task.ready'),
@@ -104,6 +172,12 @@ export const BoardEventSchema = Schema.Struct({
   message: Schema.optional(BoardMessageSchema),
   /** The task as it was after the event. Present on every task event. */
   task: Schema.optional(BoardTaskSchema),
+  /** Author of the thread root on reply/status events, for deterministic human-reply routing. */
+  threadAuthor: Schema.optional(Schema.NullOr(Schema.String)),
+  /** Last `member` author in the thread before this event, for deterministic human-reply routing. */
+  lastMemberBy: Schema.optional(Schema.NullOr(Schema.String)),
+  /** Thread root's `peerHops` after this event, for deterministic hop-cap wake suppression. */
+  threadPeerHops: Schema.optional(Schema.Finite),
 })
 export type BoardEvent = Schema.Schema.Type<typeof BoardEventSchema>
 
@@ -122,6 +196,14 @@ export const MAX_ATTACHMENTS = 10
 export const DEFAULT_LEASE_MS = 15 * 60_000
 export const MAX_LEASE_MS = 60 * 60_000
 
+/** Default consecutive member writes per thread before human input is required. */
+export const DEFAULT_THREADS_MAX_PEER_HOPS = 4
+export const DEFAULT_HUMAN_ONLY_MAX_PEER_HOPS = 1
+/** Default max teammates a member may wake in a single write. */
+export const DEFAULT_MAX_WAKE = 2
+export const MAX_REACTION_LENGTH = 32
+export const MAX_SLUG_LENGTH = 128
+
 export const BoardErrorCodeSchema = Schema.Union([
   Schema.Literal('invalid_input'),
   Schema.Literal('board_denied'),
@@ -137,6 +219,15 @@ export const BoardErrorCodeSchema = Schema.Union([
   Schema.Literal('task_finished'),
   Schema.Literal('claim_lost'),
   Schema.Literal('cursor_unknown'),
+  Schema.Literal('channel_read_only'),
+  Schema.Literal('replies_not_allowed'),
+  Schema.Literal('updates_not_allowed'),
+  Schema.Literal('tasks_not_allowed'),
+  Schema.Literal('slug_required'),
+  Schema.Literal('thread_locked'),
+  Schema.Literal('hop_limit_reached'),
+  Schema.Literal('wake_limit_exceeded'),
+  Schema.Literal('revision_conflict'),
 ])
 export type BoardErrorCode = Schema.Schema.Type<typeof BoardErrorCodeSchema>
 
@@ -152,8 +243,14 @@ export class BoardError extends Data.TaggedError('BoardError')<{
 
 export interface PostInput {
   readonly by: string
+  readonly byKind?: AuthorKind
   readonly channel: string
   readonly text: string
+  readonly summary?: string
+  /** Semantic document/topic slug. Required on `knowledge` channels (upserts in place). */
+  readonly slug?: string
+  /** Explicit member names to wake. Decoupled from prose `@mentions`. */
+  readonly wake?: readonly string[]
   readonly labels?: BoardLabels
   /** At most {@link MAX_ATTACHMENTS}. Stored and returned as given. */
   readonly attachments?: readonly Attachment[]
@@ -166,12 +263,45 @@ export interface PostInput {
 
 export interface ReplyInput {
   readonly by: string
+  readonly byKind?: AuthorKind
   /** Any message of the thread. The reply attaches to that thread's root. */
   readonly to: string
   readonly text: string
+  /** Explicit member names to wake. Decoupled from prose `@mentions`. */
+  readonly wake?: readonly string[]
   readonly labels?: BoardLabels
   readonly attachments?: readonly Attachment[]
   readonly key?: string
+}
+
+export interface UpdateInput {
+  readonly by: string
+  readonly byKind?: AuthorKind
+  readonly message: string
+  readonly text?: string
+  readonly summary?: string | null
+  readonly labels?: BoardLabels
+  readonly attachments?: readonly Attachment[]
+  /** Optimistic concurrency check: fails with `revision_conflict` if current revision differs. */
+  readonly ifRevision?: number
+}
+
+export interface ReactInput {
+  readonly by: string
+  readonly byKind?: AuthorKind
+  readonly message: string
+  /** Short token such as `ack`, `noted`, `done`, `agree`, or an emoji (1..32 chars). */
+  readonly reaction: string
+  readonly remove?: boolean
+}
+
+export interface ThreadStatusInput {
+  readonly by: string
+  readonly byKind?: AuthorKind
+  /** Thread root id (or any message in the thread). */
+  readonly thread: string
+  readonly status: ThreadStatus
+  readonly reason?: string
 }
 
 export interface LabelInput {
@@ -195,6 +325,12 @@ export interface MessageQuery {
   readonly thread?: string
   readonly by?: string
   readonly mentions?: string
+  /** Only root messages with this slug. */
+  readonly slug?: string
+  /** Only root messages in this thread status. */
+  readonly threadStatus?: ThreadStatus
+  /** When true, only thread/document roots (`re === null`). */
+  readonly rootsOnly?: boolean
   /** Every pair must be on the message. */
   readonly labels?: BoardLabels
   /** Only messages after the one with this id. */
@@ -316,6 +452,15 @@ export interface MessageBoard {
   cancel(input: TaskChangeInput): Promise<BoardTask>
 
   events(query?: EventQuery): Promise<EventPage>
+
+  /** Edit an existing message or living `knowledge` document in place. */
+  update?(input: UpdateInput): Promise<BoardMessage>
+  /** Add or remove a non-waking reaction on a message. */
+  react?(input: ReactInput): Promise<BoardMessage>
+  /** Change the lifecycle status of a thread (`open`, `waiting_on_human`, `resolved`). */
+  setThreadStatus?(input: ThreadStatusInput): Promise<BoardMessage>
+  /** Configured channel physics for this board. */
+  channels?(): Promise<readonly ChannelConfig[]>
 }
 
 /** The run a board call is made from: the swarm's run, a member's run, or a run that used a step. */
@@ -367,4 +512,116 @@ export function channelMatches(filter: string, channel: string): boolean {
 /** Whether a task is finished and will not change state again without `reopen`. */
 export function isFinishedTask(state: TaskState): boolean {
   return state === 'completed' || state === 'failed' || state === 'canceled'
+}
+
+/** Normalized channel physics resolved for a concrete channel path. */
+export interface ResolvedChannelConfig {
+  readonly name: string
+  readonly mode: ChannelMode
+  readonly description?: string
+  readonly maxPeerHops: number
+  readonly maxWake: number
+  readonly writers: ChannelWriters
+  readonly wakeOnHumanWrite: boolean
+}
+
+export function effectiveMaxPeerHops(config: Pick<ChannelConfig, 'mode' | 'maxPeerHops'>): number {
+  if (config.mode === 'knowledge' || config.mode === 'log') {
+    return 0
+  }
+
+  if (config.maxPeerHops !== undefined) {
+    return Math.max(0, Math.floor(config.maxPeerHops))
+  }
+
+  return config.mode === 'human_only'
+    ? DEFAULT_HUMAN_ONLY_MAX_PEER_HOPS
+    : DEFAULT_THREADS_MAX_PEER_HOPS
+}
+
+export function effectiveMaxWake(config: Pick<ChannelConfig, 'mode' | 'maxWake'>): number {
+  if (config.mode !== 'threads') {
+    return 0
+  }
+
+  if (config.maxWake !== undefined) {
+    return Math.max(0, Math.floor(config.maxWake))
+  }
+
+  return DEFAULT_MAX_WAKE
+}
+
+/**
+ * Resolve channel physics for `channel`. Exact name match beats the longest `/` subtree prefix.
+ * Unconfigured channels default to `mode: 'threads'`.
+ */
+export function resolveChannelConfig(
+  channels: readonly ChannelConfig[] | undefined,
+  channel: string,
+): ResolvedChannelConfig {
+  let matched: ChannelConfig | undefined
+
+  for (const entry of channels ?? []) {
+    if (entry.name === channel) {
+      matched = entry
+      break
+    }
+
+    if (entry.name.endsWith('/') && channelMatches(entry.name, channel)) {
+      if (!matched || entry.name.length > matched.name.length) {
+        matched = entry
+      }
+    }
+  }
+
+  const mode: ChannelMode = matched?.mode ?? 'threads'
+
+  const resolved: ResolvedChannelConfig = {
+    name: matched?.name ?? channel,
+    mode,
+    maxPeerHops: effectiveMaxPeerHops({ mode, maxPeerHops: matched?.maxPeerHops }),
+    maxWake: effectiveMaxWake({ mode, maxWake: matched?.maxWake }),
+    writers: matched?.writers ?? 'any',
+    wakeOnHumanWrite: matched?.wakeOnHumanWrite ?? mode === 'knowledge',
+  }
+
+  return matched?.description !== undefined
+    ? { ...resolved, description: matched.description }
+    : resolved
+}
+
+/** Whether `by` (with `byKind`) is permitted to write to a channel under its `writers` policy. */
+export function canWriteToChannel(
+  config: Pick<ResolvedChannelConfig, 'writers'>,
+  by: string,
+  byKind: AuthorKind,
+): boolean {
+  if (byKind === 'person' || byKind === 'system') {
+    return true
+  }
+
+  if (config.writers === 'any') {
+    return true
+  }
+
+  if (config.writers === 'human') {
+    return false
+  }
+
+  return config.writers.includes(by)
+}
+
+/** Normalize a list of member handles for `wake`: trim, strip leading `@`, lowercase, deduplicate. */
+export function normalizeWake(wake: readonly string[] | undefined): string[] {
+  const seen = new Set<string>()
+
+  for (const raw of wake ?? []) {
+    const cleaned = raw.trim().replace(/^@+/, '').toLowerCase()
+
+    if (cleaned !== '') {
+      seen.add(cleaned)
+    }
+  }
+
+  return [...seen]
 }

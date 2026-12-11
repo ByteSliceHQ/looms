@@ -3,7 +3,13 @@ import { Schema } from 'effect'
 import { AttachmentSchema } from '@looms/agent'
 import { defineEventCatalog } from '@looms/core'
 
-import { BoardEventSchema, BoardMessageSchema, BoardTaskSchema, TaskClaimSchema } from './board'
+import {
+  BoardEventSchema,
+  BoardMessageSchema,
+  BoardTaskSchema,
+  ChannelConfigSchema,
+  TaskClaimSchema,
+} from './board'
 import { SwarmMemberConfigSchema } from './definitions'
 
 /** Which board a member's call went to, and the id that pairs the result with its tool call. */
@@ -62,6 +68,8 @@ export const SwarmHaltedPayloadSchema = Schema.Struct({
 export const SwarmReconfiguredPayloadSchema = Schema.Struct({
   /** Full replacement roster (declarative diff applied by the swarm reducer). */
   members: Schema.Array(SwarmMemberConfigSchema),
+  /** Updated channel physics configuration (omit to keep current). */
+  channels: Schema.optional(Schema.Array(ChannelConfigSchema)),
   /** Updated shared instructions (omit to keep current, null to clear). */
   instructions: Schema.optional(Schema.NullOr(Schema.String)),
   /** Updated poll interval (omit to keep current, null for nudge-only). */
@@ -87,7 +95,10 @@ export const swarmCatalog = defineEventCatalog('swarm', {
 
   // On the run of whoever called the board: a member, or any thread that used a step.
   'message.posted': Schema.Struct({ ...CallFields, message: BoardMessageSchema }),
+  'message.updated': Schema.Struct({ ...CallFields, message: BoardMessageSchema }),
   'message.labeled': Schema.Struct({ ...CallFields, message: BoardMessageSchema }),
+  'message.reacted': Schema.Struct({ ...CallFields, message: BoardMessageSchema }),
+  'thread.status_changed': Schema.Struct({ ...CallFields, message: BoardMessageSchema }),
   'messages.read': Schema.Struct({ ...CallFields, messages: Schema.Array(BoardMessageSchema) }),
   /**
    * The files on one message. `attachments` is at the top of the payload so that an agent's

@@ -6,6 +6,7 @@ import {
   MAX_ATTACHMENTS,
   TASK_LABEL,
   type BoardErrorCode,
+  type ChannelConfig,
   type MessageBoard,
 } from './board'
 
@@ -428,6 +429,289 @@ export async function boardConformance(
         },
         () => Promise.resolve(make(clock)),
       )
+    } catch (error) {
+      failures.push(`${name}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  return failures
+}
+
+/** Standard channel layout used by {@link boardChannelPhysicsConformance}. */
+export const CONFORMANCE_CHANNELS: readonly ChannelConfig[] = [
+  { name: 'facts', mode: 'knowledge', description: 'Living facts' },
+  { name: 'owner-facts', mode: 'knowledge', writers: 'human' },
+  { name: 'needs-owner', mode: 'human_only', description: 'Escalations' },
+  { name: 'inquiries', mode: 'threads', maxPeerHops: 2, maxWake: 1 },
+  { name: 'activity', mode: 'log', description: 'Operational ledger' },
+]
+
+const channelPhysicsChecks = {
+  'knowledge channels require a slug and upsert in place without allowing replies or tasks': async (
+    board,
+  ) => {
+    await refused(
+      board.post({ by: 'concierge', byKind: 'member', channel: 'facts', text: 'no slug' }),
+      'slug_required',
+    )
+
+    const v1 = await board.post({
+      by: 'concierge',
+      byKind: 'member',
+      channel: 'facts',
+      slug: 'rates/seasonal',
+      summary: 'Seasonal rates',
+      text: 'Winter: $400',
+    })
+
+    expect(v1.revision === 1 && v1.slug === 'rates/seasonal', 'knowledge doc v1 metadata wrong')
+
+    const v2 = await board.post({
+      by: 'owner',
+      byKind: 'person',
+      channel: 'facts',
+      slug: 'rates/seasonal',
+      summary: '2026 Seasonal rates',
+      text: 'Winter: $450',
+    })
+
+    expect(v2.id === v1.id && v2.revision === 2, 'knowledge upsert must update in place')
+    expect(v2.updatedByKind === 'person', 'knowledge upsert must record person provenance')
+
+    const docs = await board.messages({ channel: 'facts', rootsOnly: true })
+
+    expect(docs.length === 1 && docs[0]?.text === 'Winter: $450', 'knowledge upsert duplicated doc')
+
+    await refused(
+      board.reply({ by: 'concierge', byKind: 'member', to: v1.id, text: 'comment' }),
+      'replies_not_allowed',
+    )
+
+    await refused(
+      board.createTask({ by: 'concierge', channel: 'facts', text: 'bad task' }),
+      'tasks_not_allowed',
+    )
+
+    await refused(
+      board.post({
+        by: 'concierge',
+        byKind: 'member',
+        channel: 'owner-facts',
+        slug: 'rates',
+        text: 'cannot write',
+      }),
+      'channel_read_only',
+    )
+  },
+
+  'update supports optimistic concurrency via ifRevision': async (board) => {
+    expect(board.update !== undefined, 'board.update must be implemented')
+
+    const doc = await board.post({
+      by: 'concierge',
+      byKind: 'member',
+      channel: 'facts',
+      slug: 'pets',
+      text: 'Dogs allowed',
+    })
+
+    const updated = await board.update!({
+      by: 'rate-keeper',
+      byKind: 'member',
+      message: doc.id,
+      text: 'Dogs allowed with $75 fee',
+      ifRevision: 1,
+    })
+
+    expect(updated.revision === 2, 'update did not increment revision')
+
+    await refused(
+      board.update!({
+        by: 'concierge',
+        byKind: 'member',
+        message: doc.id,
+        text: 'stale edit',
+        ifRevision: 1,
+      }),
+      'revision_conflict',
+    )
+  },
+
+  'human_only channels auto-lock member threads until a person replies': async (board) => {
+    const ask = await board.post({
+      by: 'rate-keeper',
+      byKind: 'member',
+      channel: 'needs-owner',
+      slug: 'missing-rates',
+      summary: 'Need 2026 rate sheet',
+      text: 'Please drop the seasonal rate sheet.',
+    })
+
+    expect(ask.threadStatus === 'waiting_on_human', 'human_only post must start waiting_on_human')
+
+    await refused(
+      board.reply({ by: 'concierge', byKind: 'member', to: ask.id, text: 'piling on' }),
+      'thread_locked',
+    )
+
+    await refused(
+      board.setThreadStatus!({
+        by: 'concierge',
+        byKind: 'member',
+        thread: ask.id,
+        status: 'open',
+      }),
+      'thread_locked',
+    )
+
+    // Person replies -> auto-reopens thread and resets peerHops.
+    await board.reply({ by: 'owner', byKind: 'person', to: ask.id, text: 'Uploaded to #facts.' })
+
+    const [reopened] = await board.messages({ id: ask.id })
+
+    expect(reopened?.threadStatus === 'open', 'person reply must reopen human_only thread')
+
+    // Member gets 1 follow-up reply (default maxPeerHops: 1 on human_only).
+    await board.reply({
+      by: 'rate-keeper',
+      byKind: 'member',
+      to: ask.id,
+      text: 'Got it, quoting now.',
+    })
+
+    await refused(
+      board.reply({ by: 'concierge', byKind: 'member', to: ask.id, text: 'one too many' }),
+      'hop_limit_reached',
+    )
+  },
+
+  'threads enforce maxPeerHops, maxWake, thread locks, and human reset': async (board) => {
+    const root = await board.post({
+      by: 'guest',
+      byKind: 'person',
+      channel: 'inquiries',
+      text: 'Hello, looking at Dec 18-22',
+    })
+
+    await refused(
+      board.reply({
+        by: 'concierge',
+        byKind: 'member',
+        to: root.id,
+        text: 'checking',
+        wake: ['rate-keeper', 'property-ops'],
+      }),
+      'wake_limit_exceeded',
+    )
+
+    await board.reply({
+      by: 'concierge',
+      byKind: 'member',
+      to: root.id,
+      text: 'hop 1',
+      wake: ['rate-keeper'],
+    })
+
+    await board.reply({
+      by: 'rate-keeper',
+      byKind: 'member',
+      to: root.id,
+      text: 'hop 2',
+      wake: ['concierge'],
+    })
+
+    await refused(
+      board.reply({ by: 'concierge', byKind: 'member', to: root.id, text: 'hop 3 blocked' }),
+      'hop_limit_reached',
+    )
+
+    // Human reply resets peerHops to 0.
+    await board.reply({ by: 'guest', byKind: 'person', to: root.id, text: '4 adults, 1 dog' })
+
+    const afterHuman = await board.reply({
+      by: 'concierge',
+      byKind: 'member',
+      to: root.id,
+      text: 'quoted!',
+    })
+
+    expect(afterHuman.re === root.id, 'human reply must reset peer hop counter')
+
+    const resolved = await board.setThreadStatus!({
+      by: 'concierge',
+      byKind: 'member',
+      thread: root.id,
+      status: 'resolved',
+      reason: 'Quote sent',
+    })
+
+    expect(resolved.threadStatus === 'resolved', 'setThreadStatus must mark resolved')
+
+    await refused(
+      board.reply({ by: 'rate-keeper', byKind: 'member', to: root.id, text: 'after resolve' }),
+      'thread_locked',
+    )
+  },
+
+  'log channels are append-only and reactions toggle without error': async (board) => {
+    const entry = await board.post({
+      by: 'concierge',
+      byKind: 'member',
+      channel: 'activity',
+      text: 'Sent quote #101',
+    })
+
+    await refused(
+      board.reply({ by: 'rate-keeper', byKind: 'member', to: entry.id, text: 'nice' }),
+      'replies_not_allowed',
+    )
+
+    await refused(
+      board.update!({ by: 'concierge', byKind: 'member', message: entry.id, text: 'edited' }),
+      'updates_not_allowed',
+    )
+
+    const reacted = await board.react!({
+      by: 'rate-keeper',
+      byKind: 'member',
+      message: entry.id,
+      reaction: 'ack',
+    })
+
+    expect(reacted.reactions?.ack?.includes('rate-keeper') === true, 'reaction was not added')
+
+    const unReacted = await board.react!({
+      by: 'rate-keeper',
+      byKind: 'member',
+      message: entry.id,
+      reaction: 'ack',
+      remove: true,
+    })
+
+    expect(unReacted.reactions?.ack === undefined, 'reaction was not removed')
+  },
+} satisfies { readonly [name: string]: (board: MessageBoard) => Promise<void> }
+
+/**
+ * Runs the channel physics contract against a board implementation configured with
+ * {@link CONFORMANCE_CHANNELS}.
+ */
+export async function boardChannelPhysicsConformance(
+  make: (
+    clock: ConformanceClock,
+    channels: readonly ChannelConfig[],
+  ) => MessageBoard | Promise<MessageBoard>,
+): Promise<string[]> {
+  const failures: string[] = []
+
+  for (const [name, check] of Object.entries(channelPhysicsChecks)) {
+    let time = 1_000_000
+
+    try {
+      const clock = { now: () => time }
+      const board = await make(clock, CONFORMANCE_CHANNELS)
+
+      await check(board)
     } catch (error) {
       failures.push(`${name}: ${error instanceof Error ? error.message : String(error)}`)
     }

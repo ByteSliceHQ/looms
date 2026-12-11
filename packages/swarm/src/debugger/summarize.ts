@@ -73,8 +73,34 @@ export function summarizeSwarmEvent(event: DebuggerEvent): EventSummary | undefi
       }
     }
 
+    case 'swarm.message.updated': {
+      const message = jsonFields(payload.message)
+      const channel = jsonText(message.channel)
+      return {
+        title: 'updated message',
+        detail: [
+          channel === undefined ? undefined : `#${channel}`,
+          jsonText(message.slug) ?? jsonText(message.id),
+        ]
+          .filter(Boolean)
+          .join(' '),
+      }
+    }
+
     case 'swarm.message.labeled':
       return { title: 'labeled message', detail: jsonText(jsonFields(payload.message).id) }
+    case 'swarm.message.reacted':
+      return { title: 'reacted to message', detail: jsonText(jsonFields(payload.message).id) }
+
+    case 'swarm.thread.status_changed': {
+      const message = jsonFields(payload.message)
+      const status = jsonText(message.threadStatus)
+      return {
+        title: status ? `thread ${status}` : 'thread status changed',
+        detail: jsonText(message.id),
+      }
+    }
+
     case 'swarm.messages.read':
       return { title: 'read messages', detail: count(payload.messages, 'message') }
     case 'swarm.attachments.viewed':
