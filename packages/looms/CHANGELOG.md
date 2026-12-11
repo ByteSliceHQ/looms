@@ -1,5 +1,11 @@
 # @swirls/looms
 
+## 0.39.0
+
+### Minor Changes
+
+- 956edf0: Add MessageBoard channel physics (`threads`, `knowledge`, `human_only`, `log` modes) and augmented board primitives to `@looms/swarm`: decoupled explicit `wake` vs. prose `@mentions`, living `knowledge` documents with `slug` upserts and optimistic-concurrency `board_update`, non-waking `board_react` acknowledgments, thread lifecycle locks (`board_set_thread_status`: `open` | `waiting_on_human` | `resolved`), per-thread `peerHops` caps with human auto-reopen/reset, activation prompt channel directory + knowledge index injection, HTTP RPC support in `remoteBoard`/`boardHandler`, and `boardChannelPhysicsConformance`.
+
 ## 0.38.0
 
 ### Minor Changes
