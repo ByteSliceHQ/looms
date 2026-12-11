@@ -13,8 +13,12 @@ import { channelMatches, type BoardEvent } from './board'
 import {
   DEFAULT_ACTIVATION_RETRIES,
   SwarmStartSchema,
+  swarmMembersError,
+  swarmPollIntervalError,
+  toMemberConfig,
   type SwarmDefinition,
   type SwarmMember,
+  type SwarmMemberConfig,
 } from './definitions'
 import { activateEffect, pullEffect } from './effects'
 import { swarmModule } from './scope'
@@ -60,6 +64,14 @@ export interface SwarmState {
   readonly nextPullAt: number | null
   /** Something may have been written while a pull was in flight, so pull once more after it. */
   readonly dirty: boolean
+  /** Active member roster snapshotted into state so replay is independent of definition edits. */
+  readonly roster: { readonly [name: string]: SwarmMemberConfig }
+  /** Active shared instructions included in every member's activation prompt. */
+  readonly instructions: string | null
+  /** Active poll interval, or null when the swarm only pulls on a nudge. */
+  readonly pollIntervalMs: number | null
+  /** Latest host revision tag from `reconfigure`, or null if never set. */
+  readonly revision: string | null
   readonly members: { readonly [name: string]: SwarmMemberState }
   /** Wakes nobody and reads nothing until resumed, keeping its cursor and inboxes. */
   readonly paused: boolean
@@ -120,12 +132,36 @@ export function concerns(member: SwarmMember, event: BoardEvent): boolean {
   )
 }
 
-function deliver(
-  state: SwarmState,
-  definition: SwarmDefinition,
-  events: readonly BoardEvent[],
-): SwarmState['members'] {
-  const woken = definition.members.flatMap((member) => {
+function buildRoster(members: readonly SwarmMember[]): SwarmState['roster'] {
+  const roster: { [name: string]: SwarmMemberConfig } = {}
+
+  for (const member of members) {
+    roster[member.name] = toMemberConfig(member)
+  }
+
+  return roster
+}
+
+function hasRosterExpansion(previous: SwarmState['roster'], next: SwarmState['roster']): boolean {
+  for (const member of Object.values(next)) {
+    const prior = previous[member.name]
+
+    if (!prior) {
+      return true
+    }
+
+    const priorChannels = prior.channels ?? []
+
+    if ((member.channels ?? []).some((channel) => !priorChannels.includes(channel))) {
+      return true
+    }
+  }
+
+  return false
+}
+
+function deliver(state: SwarmState, events: readonly BoardEvent[]): SwarmState['members'] {
+  const woken = Object.values(state.roster).flatMap((member) => {
     const concerning = events.filter((event) => concerns(member, event))
 
     if (concerning.length === 0) {
@@ -326,6 +362,10 @@ export function createSwarmThread(
         pullNow: true,
         nextPullAt: null,
         dirty: false,
+        roster: definition ? buildRoster(definition.members) : {},
+        instructions: definition?.instructions ?? null,
+        pollIntervalMs: definition ? definition.pollIntervalMs : null,
+        revision: null,
         members: {},
         paused: false,
         stopped: false,
@@ -340,8 +380,6 @@ export function createSwarmThread(
             return state
           }
 
-          const definition = definitions.get(state.definitionName, state.definitionVersion)
-
           return cutBatches(
             {
               ...state,
@@ -351,9 +389,7 @@ export function createSwarmThread(
               pullNow: state.dirty || event.payload.more,
               nextPullAt: event.payload.nextPullAt,
               dirty: false,
-              members: definition
-                ? deliver(state, definition, event.payload.events)
-                : state.members,
+              members: deliver(state, event.payload.events),
             },
             event.ts,
           )
@@ -394,12 +430,22 @@ export function createSwarmThread(
           }
 
           const [name, member] = entry
+          const defined = state.roster[name]
 
-          const defined = definitions
-            .get(state.definitionName, state.definitionVersion)
-            ?.members.find((item) => item.name === name)
+          // A member removed from the roster mid-run is never retried and is dropped once idle.
+          if (!defined) {
+            const members: { [key: string]: SwarmMemberState } = {}
 
-          const rest = defined?.restMs
+            for (const [key, item] of Object.entries(state.members)) {
+              if (key !== name) {
+                members[key] = item
+              }
+            }
+
+            return cutBatches(requestPull({ ...state, members }, event.ts), event.ts)
+          }
+
+          const rest = defined.restMs
 
           // The member most likely wrote to the board, so read it again before going idle.
           return cutBatches(
@@ -412,7 +458,7 @@ export function createSwarmThread(
                     ...settled(
                       member,
                       event.payload.status === 'failed' && !state.stopped,
-                      defined?.retries ?? DEFAULT_ACTIVATION_RETRIES,
+                      defined.retries ?? DEFAULT_ACTIVATION_RETRIES,
                     ),
                     runId: null,
                     restUntil: rest === undefined ? null : event.ts + rest,
@@ -506,10 +552,88 @@ export function createSwarmThread(
           return { ...state, stopped: true, paused: false, members }
         }
 
-        case 'swarm.restarted': {
-          const known = definitions.get(state.definitionName, state.definitionVersion) !== undefined
+        case 'swarm.reconfigured': {
+          if (state.invalid !== null) {
+            return state
+          }
 
-          return nextGeneration(state, event.payload, known)
+          if (
+            swarmMembersError(event.payload.members) !== null ||
+            swarmPollIntervalError(event.payload.pollIntervalMs) !== null
+          ) {
+            return state
+          }
+
+          const nextRoster = buildRoster(event.payload.members)
+
+          const nextInstructions =
+            event.payload.instructions === undefined
+              ? state.instructions
+              : event.payload.instructions
+
+          const nextPollIntervalMs =
+            event.payload.pollIntervalMs === undefined
+              ? state.pollIntervalMs
+              : event.payload.pollIntervalMs
+
+          const nextRevision =
+            event.payload.revision === undefined ? state.revision : event.payload.revision
+
+          const nextMembers: { [name: string]: SwarmMemberState } = {}
+
+          for (const [name, member] of Object.entries(state.members)) {
+            if (Object.hasOwn(nextRoster, name)) {
+              nextMembers[name] = member
+            } else if (member.runId !== null) {
+              nextMembers[name] = { ...member, inbox: [], batch: null }
+            }
+          }
+
+          const pollChanged = nextPollIntervalMs !== state.pollIntervalMs
+          const rosterExpanded = hasRosterExpansion(state.roster, nextRoster)
+
+          let next: SwarmState = {
+            ...state,
+            roster: nextRoster,
+            instructions: nextInstructions,
+            pollIntervalMs: nextPollIntervalMs,
+            revision: nextRevision,
+            members: nextMembers,
+          }
+
+          if (!next.stopped && !next.paused) {
+            if (pollChanged || rosterExpanded) {
+              next = requestPull(next, event.ts)
+            }
+
+            next = cutBatches(next, event.ts)
+          }
+
+          return next
+        }
+
+        case 'swarm.restarted': {
+          if (Object.keys(state.roster).length > 0) {
+            return nextGeneration(state, event.payload, true)
+          }
+
+          const definition = definitions.get(state.definitionName, state.definitionVersion)
+
+          if (!definition) {
+            return nextGeneration(state, event.payload, state.revision !== null)
+          }
+
+          const seeded =
+            state.invalid !== null && state.revision === null
+              ? {
+                  ...state,
+                  roster: buildRoster(definition.members),
+                  instructions: definition.instructions ?? null,
+                  pollIntervalMs: definition.pollIntervalMs,
+                }
+              : state
+
+          return nextGeneration(seeded, event.payload, true)
         }
 
         case 'swarm.halted':
@@ -548,7 +672,14 @@ export function createSwarmThread(
       }
 
       const effects: RuntimeEffect[] = []
-      const pull = { ...definition, board: state.board, after: state.cursor, pull: state.pulls }
+
+      const pull = {
+        ...definition,
+        board: state.board,
+        after: state.cursor,
+        pull: state.pulls,
+        pollIntervalMs: state.pollIntervalMs,
+      }
 
       // A resting member is woken by the pull that follows its rest, so one is due by then.
       const at = nextScheduledPull(state)
@@ -559,8 +690,24 @@ export function createSwarmThread(
         effects.push(invoke(pullEffect, pull, pullTag(state, String(at)), { at }))
       }
 
+      const allMembers = Object.values(state.roster)
+
       for (const [name, member] of members) {
         if (member.batch !== null && member.runId === null) {
+          const memberConfig = state.roster[name]
+
+          if (!memberConfig) {
+            continue
+          }
+
+          const others = allMembers
+            .filter((other) => other.name !== name)
+            .map((other) =>
+              other.description === undefined
+                ? { name: other.name }
+                : { name: other.name, description: other.description },
+            )
+
           effects.push(
             invoke(
               activateEffect,
@@ -575,6 +722,10 @@ export function createSwarmThread(
                   member.failures > 0
                     ? { attempt: member.failures, error: member.lastError }
                     : undefined,
+                memberConfig,
+                others,
+                instructions: state.instructions,
+                swarmName: state.definitionName,
               },
               activationTag(state.generation, name, member.activations),
             ),

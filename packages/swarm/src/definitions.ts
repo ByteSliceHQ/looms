@@ -55,6 +55,119 @@ export interface SwarmMember {
   readonly retries?: number
 }
 
+/** Serializable reference to the definition a swarm member launches. */
+export const SwarmAgentRefSchema = Schema.Struct({
+  kind: Schema.String,
+  name: Schema.String,
+  version: Schema.optional(Schema.String),
+})
+export type SwarmAgentRef = Schema.Schema.Type<typeof SwarmAgentRefSchema>
+
+/** Serializable member configuration stored in `SwarmState` and `swarm.reconfigured` events. */
+export const SwarmMemberConfigSchema = Schema.Struct({
+  name: Schema.String,
+  agent: SwarmAgentRefSchema,
+  description: Schema.optional(Schema.String),
+  channels: Schema.optional(Schema.Array(Schema.String)),
+  restMs: Schema.optional(Schema.Finite),
+  retries: Schema.optional(Schema.Finite),
+})
+export type SwarmMemberConfig = Schema.Schema.Type<typeof SwarmMemberConfigSchema>
+
+/** Convert a `SwarmMember` into its JSON-serializable config, stripping non-serializable ref fields. */
+export function toMemberConfig(member: SwarmMember): SwarmMemberConfig {
+  const agent: SwarmAgentRef =
+    member.agent.version === undefined
+      ? { kind: member.agent.kind, name: member.agent.name }
+      : { kind: member.agent.kind, name: member.agent.name, version: member.agent.version }
+
+  let config: SwarmMemberConfig = { name: member.name, agent }
+
+  if (member.description !== undefined) {
+    config = { ...config, description: member.description }
+  }
+
+  if (member.channels !== undefined) {
+    config = { ...config, channels: [...member.channels] }
+  }
+
+  if (member.restMs !== undefined) {
+    config = { ...config, restMs: member.restMs }
+  }
+
+  if (member.retries !== undefined) {
+    config = { ...config, retries: member.retries }
+  }
+
+  return config
+}
+
+/** Return the first validation error across `members`, or null when all members are valid. */
+export function swarmMembersError(
+  members: readonly SwarmMember[],
+  swarmName?: string,
+): string | null {
+  const names = new Set<string>()
+
+  for (const member of members) {
+    if (!MEMBER_NAME.test(member.name)) {
+      return `Swarm member name "${member.name}" must be lowercase letters, digits and hyphens`
+    }
+
+    if (names.has(member.name)) {
+      return swarmName === undefined
+        ? `Swarm lists member "${member.name}" twice`
+        : `Swarm "${swarmName}" lists member "${member.name}" twice`
+    }
+
+    names.add(member.name)
+
+    if (member.restMs !== undefined && !(Number.isFinite(member.restMs) && member.restMs > 0)) {
+      return `Swarm member "${member.name}" has a restMs that is not above zero`
+    }
+
+    if (
+      member.retries !== undefined &&
+      !(Number.isInteger(member.retries) && member.retries >= 0)
+    ) {
+      return `Swarm member "${member.name}" has retries that are not a whole number`
+    }
+  }
+
+  return null
+}
+
+/** Throw if any member in `members` fails swarm member validation. */
+export function validateSwarmMembers(members: readonly SwarmMember[], swarmName?: string): void {
+  const error = swarmMembersError(members, swarmName)
+
+  if (error !== null) {
+    throw new Error(error)
+  }
+}
+
+/** Return a validation error when `pollIntervalMs` is neither null/undefined nor a positive finite number. */
+export function swarmPollIntervalError(pollIntervalMs: number | null | undefined): string | null {
+  if (
+    pollIntervalMs !== undefined &&
+    pollIntervalMs !== null &&
+    !(Number.isFinite(pollIntervalMs) && pollIntervalMs > 0)
+  ) {
+    return 'Swarm pollIntervalMs must be above zero or null'
+  }
+
+  return null
+}
+
+/** Throw if `pollIntervalMs` is set to a non-positive or non-finite number. */
+export function validatePollIntervalMs(pollIntervalMs: number | null | undefined): void {
+  const error = swarmPollIntervalError(pollIntervalMs)
+
+  if (error !== null) {
+    throw new Error(error)
+  }
+}
+
 /** How often a member whose run failed is woken again for the same activity, unless it says. */
 export const DEFAULT_ACTIVATION_RETRIES = 2
 
@@ -84,32 +197,8 @@ export function defineSwarm<TName extends string>(def: {
   readonly instructions?: string
   readonly pollIntervalMs?: number | null
 }): SwarmDefinition<TName> {
-  const names = new Set<string>()
-
-  for (const member of def.members) {
-    if (!MEMBER_NAME.test(member.name)) {
-      throw new Error(
-        `Swarm member name "${member.name}" must be lowercase letters, digits and hyphens`,
-      )
-    }
-
-    if (names.has(member.name)) {
-      throw new Error(`Swarm "${def.name}" lists member "${member.name}" twice`)
-    }
-
-    names.add(member.name)
-
-    if (member.restMs !== undefined && !(member.restMs > 0)) {
-      throw new Error(`Swarm member "${member.name}" has a restMs that is not above zero`)
-    }
-
-    if (
-      member.retries !== undefined &&
-      !(Number.isInteger(member.retries) && member.retries >= 0)
-    ) {
-      throw new Error(`Swarm member "${member.name}" has retries that are not a whole number`)
-    }
-  }
+  validateSwarmMembers(def.members, def.name)
+  validatePollIntervalMs(def.pollIntervalMs)
 
   return swarmKind.define({
     ...def,

@@ -45,6 +45,17 @@ export function summarizeSwarmEvent(event: DebuggerEvent): EventSummary | undefi
       return { title: 'swarm resumed' }
     case 'swarm.restarted':
       return { title: 'swarm restarted', detail: jsonText(payload.board) }
+
+    case 'swarm.reconfigured': {
+      const revision = jsonText(payload.revision)
+      const members = count(payload.members, 'member')
+
+      return {
+        title: 'swarm reconfigured',
+        detail: revision === undefined ? members : `${members} (${revision})`,
+      }
+    }
+
     case 'swarm.halted':
       return { title: 'swarm halted', detail: jsonText(payload.error) }
 

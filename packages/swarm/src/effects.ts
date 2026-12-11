@@ -12,8 +12,8 @@ import {
 } from '@looms/core'
 
 import { BoardError, BoardEventSchema, BoardLabelsSchema, TaskStateSchema } from './board'
-import type { Activation } from './definitions'
-import { activationAttachments, activationPrompt } from './prompt'
+import { SwarmMemberConfigSchema, type Activation, type SwarmMember } from './definitions'
+import { activationAttachments, activationPrompt, type ActivationPromptMember } from './prompt'
 import { swarmModule, type SwarmEvent } from './scope'
 import { BoardsTag, SwarmDefinitionsTag } from './services'
 
@@ -32,6 +32,13 @@ const PullInputSchema = Schema.Struct({
   board: Schema.String,
   after: Schema.NullOr(Schema.String),
   pull: Schema.Finite,
+  /** Live poll interval from `SwarmState`. Omit only on effects queued before dynamic rosters. */
+  pollIntervalMs: Schema.optional(Schema.NullOr(Schema.Finite)),
+})
+
+const OtherMemberSchema = Schema.Struct({
+  name: Schema.String,
+  description: Schema.optional(Schema.String),
 })
 
 const ActivateInputSchema = Schema.Struct({
@@ -46,6 +53,14 @@ const ActivateInputSchema = Schema.Struct({
   retry: Schema.optional(
     Schema.Struct({ attempt: Schema.Finite, error: Schema.NullOr(Schema.String) }),
   ),
+  /** Live member config snapshot from `SwarmState`. */
+  memberConfig: Schema.optional(SwarmMemberConfigSchema),
+  /** Other active members in the roster for the activation prompt directory. */
+  others: Schema.optional(Schema.Array(OtherMemberSchema)),
+  /** Live shared instructions from `SwarmState`. */
+  instructions: Schema.optional(Schema.NullOr(Schema.String)),
+  /** Swarm name for the activation prompt and `Activation.swarm.name`. */
+  swarmName: Schema.optional(Schema.String),
 })
 
 export const pullEffect = swarmModule.effect({
@@ -56,10 +71,18 @@ export const pullEffect = swarmModule.effect({
   execute: (input, ctx) =>
     Effect.gen(function* () {
       const boards = yield* BoardsTag
-      const definitions = yield* SwarmDefinitionsTag
       const now = yield* Clock.currentTimeMillis
 
-      const definition = yield* definitions.resolve(input.definitionName, input.definitionVersion)
+      let interval: number | null
+
+      if (input.pollIntervalMs !== undefined) {
+        interval = input.pollIntervalMs
+      } else {
+        const definitions = yield* SwarmDefinitionsTag
+        const definition = yield* definitions.resolve(input.definitionName, input.definitionVersion)
+
+        interval = definition?.pollIntervalMs ?? null
+      }
 
       const read = (after: string | undefined) =>
         boards.call(input.board, ctx, (board) => board.events({ after, limit: PULL_LIMIT }))
@@ -80,8 +103,6 @@ export const pullEffect = swarmModule.effect({
           failEffect({ error: `${refusal.code}: ${refusal.message}`, nonRetryable: true }),
         ),
       )
-
-      const interval = definition?.pollIntervalMs ?? null
 
       return [
         swarmModule.input(
@@ -130,18 +151,35 @@ export const activateEffect = swarmModule.effect({
   retry: RETRY,
   execute: (input, ctx) =>
     Effect.gen(function* () {
-      const definitions = yield* SwarmDefinitionsTag
       const launcher = yield* RunLauncherTag
       const now = yield* Clock.currentTimeMillis
 
-      const definition = yield* definitions.resolve(input.definitionName, input.definitionVersion)
-      const member = definition?.members.find((item) => item.name === input.member)
+      let swarmName: string
+      let instructions: string | null
+      let member: SwarmMember
+      let promptMembers: readonly ActivationPromptMember[]
 
-      if (!definition || !member) {
-        return yield* failEffect({
-          error: `Swarm "${input.definitionName}@${input.definitionVersion}" has no member "${input.member}"`,
-          nonRetryable: true,
-        })
+      if (input.memberConfig !== undefined) {
+        swarmName = input.swarmName ?? input.definitionName
+        instructions = input.instructions ?? null
+        member = input.memberConfig
+        promptMembers = [input.memberConfig, ...(input.others ?? [])]
+      } else {
+        const definitions = yield* SwarmDefinitionsTag
+        const definition = yield* definitions.resolve(input.definitionName, input.definitionVersion)
+        const found = definition?.members.find((item) => item.name === input.member)
+
+        if (!definition || !found) {
+          return yield* failEffect({
+            error: `Swarm "${input.definitionName}@${input.definitionVersion}" has no member "${input.member}"`,
+            nonRetryable: true,
+          })
+        }
+
+        swarmName = definition.name
+        instructions = definition.instructions ?? null
+        member = found
+        promptMembers = definition.members
       }
 
       const generation = input.generation ?? 1
@@ -154,10 +192,15 @@ export const activateEffect = swarmModule.effect({
       const attachments = activationAttachments(input.events)
 
       const activation: Activation = {
-        prompt: activationPrompt(definition, member, input.events, input.retry),
+        prompt: activationPrompt(
+          { name: swarmName, instructions, members: promptMembers },
+          member,
+          input.events,
+          input.retry,
+        ),
         attachments: attachments.length > 0 ? attachments : undefined,
         swarm: {
-          name: definition.name,
+          name: swarmName,
           runId: ctx.runId,
           board: input.board,
           member: member.name,
