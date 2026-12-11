@@ -28,7 +28,7 @@ export interface ThreadContext {
 
 export interface ThreadDefinition<S = any> {
   readonly kind: string
-  readonly shape?: unknown
+  readonly shape?: SchemaInput
   readonly input?: SchemaInput
   /**
    * Drop this thread's completed effect ids once it stops enabling them. Safe only for threads
@@ -80,7 +80,7 @@ export function defineThread<
 
 export function defineThread(def: {
   readonly kind: string
-  readonly shape?: unknown
+  readonly shape?: SchemaInput
   readonly input?: SchemaInput
   readonly forgetsCompletedEffects?: boolean
   readonly handlesEffectFailures?: boolean

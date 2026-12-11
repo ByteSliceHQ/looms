@@ -32,6 +32,7 @@ import type {
   RunSummary,
   SnapshotStore,
   SnapshotStoreError,
+  StaleSnapshotError,
 } from '@looms/core'
 import type { EventStoreTrimmedError } from '@looms/core'
 
@@ -47,7 +48,17 @@ export type WakeError =
   | EventStoreTrimmedError
   | EventStoreFencedError
   | EventStoreError
+  | StaleSnapshotError
   | Error
+
+/**
+ * How the runtime handles a persisted snapshot whose thread state no longer matches the
+ * thread's declared `shape` schema:
+ * - `'replay'` (default): log a warning, discard the stale snapshot, and replay the event log
+ *   from seq 1 (failing with `StaleSnapshotError` if the log was trimmed behind the snapshot).
+ * - `'fail'`: fail immediately with `StaleSnapshotError` without replaying the event log.
+ */
+export type StaleSnapshotPolicy = 'replay' | 'fail'
 
 export interface CreateRuntimeOptions<
   TModules extends readonly AnyRuntimeModule[] = readonly AnyRuntimeModule[],
@@ -91,6 +102,13 @@ export interface CreateRuntimeOptions<
   readonly maxPendingRunOperations?: number
   /** Defaults to the EventStore's attached store or an in-memory SnapshotStore. */
   readonly snapshotStore?: SnapshotStore
+  /**
+   * How to handle a persisted snapshot whose thread state no longer matches the thread's
+   * declared `shape` schema. Default `'replay'`: log a warning, discard the snapshot, and replay
+   * the event log from seq 1 (failing with `StaleSnapshotError` if the log was trimmed). Set
+   * `'fail'` to fail immediately with `StaleSnapshotError` instead of replaying.
+   */
+  readonly onStaleSnapshot?: StaleSnapshotPolicy
   /** Trim the event log behind the oldest kept snapshot. Also sets how many snapshots to keep. */
   readonly trimAfterSnapshot?: {
     keepSnapshots: number
@@ -293,7 +311,11 @@ export interface LoomsRuntime<
     runId: string,
   ): Effect.Effect<
     RunState,
-    EventStoreTruncationError | EventStoreTrimmedError | EventStoreError | DefinitionResolveError,
+    | EventStoreTruncationError
+    | EventStoreTrimmedError
+    | EventStoreError
+    | DefinitionResolveError
+    | StaleSnapshotError,
     EventStoreTag
   >
   getEvents(
@@ -312,7 +334,11 @@ export interface LoomsRuntime<
     runId: string,
   ): Effect.Effect<
     RunOperationalStatus,
-    EventStoreError | EventStoreTrimmedError | EventStoreTruncationError | DefinitionResolveError,
+    | EventStoreError
+    | EventStoreTrimmedError
+    | EventStoreTruncationError
+    | DefinitionResolveError
+    | StaleSnapshotError,
     EventStoreTag
   >
   retryEffect(
@@ -355,7 +381,11 @@ export interface LoomsRuntime<
     callback: WorkerCallback,
   ): Effect.Effect<
     WorkerSecretsResult,
-    Error | EventStoreTruncationError | EventStoreTrimmedError | EventStoreError,
+    | Error
+    | EventStoreTruncationError
+    | EventStoreTrimmedError
+    | EventStoreError
+    | StaleSnapshotError,
     EventStoreTag
   >
   readonly listRuns: Effect.Effect<string[], EventStoreError, EventStoreTag>
@@ -366,18 +396,27 @@ export interface LoomsRuntime<
     | EventStoreTrimmedError
     | EventStoreTruncationError
     | SnapshotStoreError
-    | DefinitionResolveError,
+    | DefinitionResolveError
+    | StaleSnapshotError,
     EventStoreTag
   >
   readonly rescanTimers: Effect.Effect<
     number,
-    EventStoreTruncationError | EventStoreTrimmedError | EventStoreError | DefinitionResolveError,
+    | EventStoreTruncationError
+    | EventStoreTrimmedError
+    | EventStoreError
+    | DefinitionResolveError
+    | StaleSnapshotError,
     EventStoreTag
   >
   /** Reschedule every durable timer and effect deadline after restart or repair. */
   readonly recoverDeadlines: Effect.Effect<
     number,
-    EventStoreTruncationError | EventStoreTrimmedError | EventStoreError | DefinitionResolveError,
+    | EventStoreTruncationError
+    | EventStoreTrimmedError
+    | EventStoreError
+    | DefinitionResolveError
+    | StaleSnapshotError,
     EventStoreTag
   >
   readonly dispose: Effect.Effect<void>

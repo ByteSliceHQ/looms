@@ -3,14 +3,17 @@ import { Clock, Data, Effect, Option } from 'effect'
 import {
   advanceCursor,
   assignSequences,
+  cleanUndefined,
   createCoalescingAppender,
   emptyCursor,
   EventStoreTrimmedError,
   hashRunState,
   primePinnedDefinitions,
   primePinnedDefinitionsFromState,
+  StaleSnapshotError,
   summarizeRun,
   trimEventStoreSafely,
+  validateInputEffect,
   type AppendableEvent,
   type AppendResult,
   type ComposedRegistry,
@@ -23,13 +26,17 @@ import {
   type EventStoreTrimCoverage,
   type EventStoreTruncationError,
   type RunCursor,
+  type RunSnapshot,
+  type RunState,
   type SnapshotStore,
+  type ThreadRecord,
 } from '@looms/core'
 
 import { RuntimeExecutionError } from './errors'
 import { stripSeq, type RunCursorCache } from './helpers'
 import { notifyObserver, type RuntimeObserver } from './observer'
 import type { RunExecutionContexts } from './run-execution-context'
+import type { StaleSnapshotPolicy } from './types'
 
 class LiveAppendError extends Data.TaggedError('LiveAppendError')<{
   readonly message: string
@@ -72,9 +79,47 @@ type ReplayError =
   | EventStoreError
   | DefinitionResolveError
 
+type LoadCursorError = ReplayError | StaleSnapshotError
+
+function validateSnapshotThreads(
+  snap: RunSnapshot,
+  registry: ComposedRegistry,
+): Effect.Effect<RunState, StaleSnapshotError> {
+  return Effect.gen(function* () {
+    let nextThreads: Record<string, ThreadRecord> | undefined
+
+    for (const [threadId, record] of Object.entries(snap.state.threads)) {
+      const definition = registry.threads.get(record.kind)
+
+      if (!definition?.shape) {
+        continue
+      }
+
+      const decoded = yield* validateInputEffect(definition.shape, record.state).pipe(
+        Effect.mapError(
+          (err) =>
+            new StaleSnapshotError({
+              runId: snap.runId,
+              cursor: snap.cursor,
+              threadId,
+              kind: record.kind,
+              reason: err.message.replace(/^Invalid input:\s*/, ''),
+            }),
+        ),
+      )
+
+      nextThreads ??= { ...snap.state.threads }
+      nextThreads[threadId] = { ...record, state: cleanUndefined(decoded) }
+    }
+
+    return nextThreads === undefined ? snap.state : { ...snap.state, threads: nextThreads }
+  })
+}
+
 export interface RuntimeRepositoryOptions {
   readonly registry: ComposedRegistry
   readonly snapshotStore: SnapshotStore
+  readonly onStaleSnapshot?: StaleSnapshotPolicy
   readonly trimAfterSnapshot?: {
     readonly keepSnapshots: number
     readonly coverage?: (runId: string) => EventStoreTrimCoverage | Promise<EventStoreTrimCoverage>
@@ -90,6 +135,7 @@ export function createRuntimeRepository(options: RuntimeRepositoryOptions) {
   const {
     registry,
     snapshotStore,
+    onStaleSnapshot = 'replay',
     trimAfterSnapshot,
     keepSnapshots,
     runCache,
@@ -201,6 +247,14 @@ export function createRuntimeRepository(options: RuntimeRepositoryOptions) {
         const page = yield* store.read(runId, { fromSeq, limit })
 
         if (page.length === 0) {
+          if (first && window.checkGap && store.bounds) {
+            const bounds = yield* store.bounds(runId)
+
+            if (bounds.head > fromSeq && bounds.tail >= fromSeq) {
+              return yield* new EventStoreTrimmedError(runId, bounds.head, fromSeq)
+            }
+          }
+
           break
         }
 
@@ -254,12 +308,10 @@ export function createRuntimeRepository(options: RuntimeRepositoryOptions) {
   const loadCursorCold = (
     store: EventStore,
     runId: string,
-  ): Effect.Effect<
-    RunCursor,
-    EventStoreTruncationError | EventStoreTrimmedError | EventStoreError | DefinitionResolveError
-  > =>
+  ): Effect.Effect<RunCursor, LoadCursorError> =>
     Effect.gen(function* () {
       let cursor = emptyCursor(runId)
+      let staleSnapshot: StaleSnapshotError | undefined
 
       if (snapshotStore) {
         const loadStartedAt = currentTimeMillis()
@@ -287,22 +339,50 @@ export function createRuntimeRepository(options: RuntimeRepositoryOptions) {
         )
 
         if (Option.isSome(snap)) {
-          observe({
-            type: 'snapshot.load',
-            runId,
-            at: currentTimeMillis(),
-            latencyMs: currentTimeMillis() - loadStartedAt,
-            outcome: 'ok',
-            cursor: snap.value.cursor,
-          })
+          const validated = yield* validateSnapshotThreads(snap.value, registry).pipe(
+            Effect.map((state) => ({ ok: true as const, state })),
+            Effect.catchTag('StaleSnapshotError', (error) =>
+              Effect.succeed({ ok: false as const, error }),
+            ),
+          )
 
-          cursor = {
-            state: snap.value.state,
-            seq: snap.value.cursor,
-            durableSinceSnapshot: 0,
+          if (!validated.ok) {
+            observe({
+              type: 'snapshot.load',
+              runId,
+              at: currentTimeMillis(),
+              latencyMs: currentTimeMillis() - loadStartedAt,
+              outcome: 'stale',
+              cursor: snap.value.cursor,
+            })
+
+            if (onStaleSnapshot === 'fail') {
+              return yield* validated.error
+            }
+
+            staleSnapshot = validated.error
+
+            yield* Effect.logWarning(
+              `${validated.error.message}; discarding snapshot and replaying the event log`,
+            )
+          } else {
+            observe({
+              type: 'snapshot.load',
+              runId,
+              at: currentTimeMillis(),
+              latencyMs: currentTimeMillis() - loadStartedAt,
+              outcome: 'ok',
+              cursor: snap.value.cursor,
+            })
+
+            cursor = {
+              state: validated.state,
+              seq: snap.value.cursor,
+              durableSinceSnapshot: 0,
+            }
+
+            yield* primePinnedDefinitionsFromState(definitionResolver, validated.state)
           }
-
-          yield* primePinnedDefinitionsFromState(definitionResolver, snap.value.state)
         } else {
           observe({
             type: 'snapshot.load',
@@ -314,16 +394,36 @@ export function createRuntimeRepository(options: RuntimeRepositoryOptions) {
         }
       }
 
-      return yield* replay(store, runId, cursor, { checkGap: cursor.seq === 0 })
+      const stale = staleSnapshot
+
+      const rebuilt = yield* stale !== undefined
+        ? replay(store, runId, cursor, { checkGap: true }).pipe(
+            Effect.catchTag('EventStoreTrimmedError', (trimmed) =>
+              Effect.fail(
+                new StaleSnapshotError({
+                  runId: stale.runId,
+                  cursor: stale.cursor,
+                  threadId: stale.threadId,
+                  kind: stale.kind,
+                  reason: stale.reason,
+                  trimmedHead: trimmed.head,
+                }),
+              ),
+            ),
+          )
+        : replay(store, runId, cursor, { checkGap: cursor.seq === 0 })
+
+      if (stale !== undefined && rebuilt.seq < stale.cursor) {
+        return yield* stale
+      }
+
+      return rebuilt
     })
 
   const loadCursor = (
     store: EventStore,
     runId: string,
-  ): Effect.Effect<
-    RunCursor,
-    EventStoreTruncationError | EventStoreTrimmedError | EventStoreError | DefinitionResolveError
-  > =>
+  ): Effect.Effect<RunCursor, LoadCursorError> =>
     Effect.gen(function* () {
       const cached = runCache.get(runId)
 
@@ -484,13 +584,7 @@ export function createRuntimeRepository(options: RuntimeRepositoryOptions) {
     plan: (cursor: RunCursor) => Effect.Effect<CommitPlan<A>, E, R>,
   ): Effect.Effect<
     CommitResult<A>,
-    | E
-    | RuntimeExecutionError
-    | EventStoreAppendError
-    | EventStoreTruncationError
-    | EventStoreTrimmedError
-    | EventStoreError
-    | DefinitionResolveError,
+    E | RuntimeExecutionError | EventStoreAppendError | LoadCursorError,
     R
   > =>
     Effect.gen(function* () {

@@ -26,7 +26,7 @@ import { STRUCTURED_OUTPUT_TOOL_NAME } from './definitions'
 import { AGENT_DEPTH_ATTRIBUTE, callLlmEffect, executeToolEffect } from './effects'
 import { agentModule } from './scope'
 import { closeOpenToolCalls, insertToolResult } from './transcript'
-import { attachmentsField, inputToLines } from './types'
+import { AgentStateSchema, attachmentsField, inputToLines } from './types'
 import type { AgentState, Message, ToolCall } from './types'
 
 const IDLE_TAG = 'agent-idle'
@@ -132,8 +132,9 @@ function abandonTurn(state: AgentState): AgentState {
   }
 }
 
-export const agentThread = agentModule.thread<AgentState>({
+export const agentThread = agentModule.thread({
   kind: 'agent',
+  shape: AgentStateSchema,
   initialState: (ctx): AgentState => ({
     definitionName: ctx.definitionName,
     definitionVersion: ctx.definitionVersion,

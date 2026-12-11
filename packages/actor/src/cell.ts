@@ -26,6 +26,7 @@ import {
   type EffectWorker,
   type LoomsRuntime,
   type RunSignalOptions,
+  type StaleSnapshotPolicy,
   type StartResult,
   type StartRunArgs,
   type WakeScheduler,
@@ -63,6 +64,8 @@ export interface ActorCellOptions<
   readonly livenessLeaseMs?: number
   readonly maxPendingRunOperations?: number
   readonly snapshotStore?: SnapshotStore
+  /** See `CreateRuntimeOptions.onStaleSnapshot`. */
+  readonly onStaleSnapshot?: StaleSnapshotPolicy
   readonly trimAfterSnapshot?: {
     readonly keepSnapshots: number
     readonly coverage?: (runId: string) => EventStoreTrimCoverage | Promise<EventStoreTrimCoverage>
@@ -136,6 +139,7 @@ export function createActorCell<
     livenessLeaseMs: options.livenessLeaseMs,
     maxPendingRunOperations: options.maxPendingRunOperations,
     snapshotStore: options.snapshotStore,
+    onStaleSnapshot: options.onStaleSnapshot,
     trimAfterSnapshot: options.trimAfterSnapshot,
     attributes: options.attributes,
     observer: options.observer,

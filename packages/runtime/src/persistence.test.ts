@@ -10,7 +10,9 @@ import {
   defineRuntimeModule,
   defineThread,
   EventStoreTrimmedError,
+  StaleSnapshotError,
   createEvent,
+  hashRunState,
   snapshotStoreOf,
   complete,
   invoke,
@@ -23,6 +25,7 @@ import {
 import { defineWorkflow, workflow } from '@looms/workflow'
 
 import { createLooms } from './looms'
+import type { RuntimeObservation } from './observer'
 import { type WakeScheduler } from './runtime'
 
 function logOf(runId: string, count: number) {
@@ -893,5 +896,314 @@ describe('createLooms runtime', () => {
     }
 
     await looms.stop()
+  })
+
+  test('stale snapshot defaults to replay, emits stale observation, and heals the snapshot on next park', async () => {
+    const store = await Effect.runPromise(makeMemoryEventStore)
+    const snapshots = await Effect.runPromise(makeMemorySnapshotStore)
+
+    const counterCatalog = defineEventCatalog('stale', {
+      bumped: Schema.Struct({ by: Schema.Finite }),
+    })
+
+    const CounterV2State = Schema.Struct({
+      count: Schema.Finite,
+      label: Schema.String,
+    })
+
+    const counterThread = defineThread({
+      kind: 'stale.counter',
+      shape: CounterV2State,
+      initialState: () => ({ count: 0, label: 'v2' }),
+      step: (state, event) =>
+        event.type === 'stale.bumped' &&
+        Predicate.isObject(event.payload) &&
+        Predicate.isNumber(event.payload.by)
+          ? { ...state, count: state.count + event.payload.by }
+          : state,
+      effects: () => [],
+    })
+
+    const counterDef = { kind: 'stale.counter', name: 'counter', version: '1.0.0' } as const
+
+    const mod = defineRuntimeModule({
+      namespace: 'stale',
+      protocolVersion: '1.0.0',
+      events: counterCatalog,
+      threads: { 'stale.counter': counterThread },
+      definitions: [{ kind: 'stale.counter', name: 'counter', version: '1.0.0', value: {} }],
+    })
+
+    const writer = createLooms({
+      modules: [mod],
+      store,
+      snapshotStore: snapshots,
+      snapshotEvery: 1,
+    })
+
+    const { runId, threadId } = await writer.start(counterDef, {})
+    await writer.signal(runId, [{ type: 'stale.bumped', payload: { by: 3 } }])
+    await writer.stop()
+
+    // Overwrite the persisted snapshot with a v1 state missing the required `label` field.
+    const saved = await Effect.runPromise(snapshots.loadLatest(runId))
+    expect(saved._tag).toBe('Some')
+
+    if (saved._tag !== 'Some') {
+      return
+    }
+
+    const existingThread = saved.value.state.threads[threadId]
+    expect(existingThread).toBeDefined()
+
+    if (!existingThread) {
+      return
+    }
+
+    const staleState = {
+      ...saved.value.state,
+      threads: {
+        ...saved.value.state.threads,
+        [threadId]: { ...existingThread, state: { count: 3 } },
+      },
+    }
+
+    await Effect.runPromise(
+      snapshots.save({
+        ...saved.value,
+        state: staleState,
+        stateHash: hashRunState(staleState),
+      }),
+    )
+
+    const observations: RuntimeObservation[] = []
+
+    const reader = createLooms({
+      modules: [mod],
+      store,
+      snapshotStore: snapshots,
+      observer: { observe: (event) => void observations.push(event) },
+    })
+
+    // Default `onStaleSnapshot: 'replay'` discards the stale snapshot and replays the log.
+    const afterSignal = await reader.signal(runId, [{ type: 'stale.bumped', payload: { by: 4 } }])
+    expect(afterSignal.threads[threadId]?.state).toEqual({ count: 7, label: 'v2' })
+
+    const staleLoad = observations.find(
+      (obs) => obs.type === 'snapshot.load' && obs.outcome === 'stale',
+    )
+
+    expect(staleLoad).toBeDefined()
+
+    // Parking after the wake wrote a healed snapshot matching the current schema.
+    const healed = await Effect.runPromise(snapshots.loadLatest(runId))
+    expect(healed._tag).toBe('Some')
+
+    if (healed._tag === 'Some') {
+      expect(healed.value.state.threads[threadId]?.state).toEqual({ count: 7, label: 'v2' })
+    }
+
+    await reader.stop()
+  })
+
+  test('onStaleSnapshot: fail rejects immediately with StaleSnapshotError', async () => {
+    const store = await Effect.runPromise(makeMemoryEventStore)
+    const snapshots = await Effect.runPromise(makeMemorySnapshotStore)
+
+    const StrictState = Schema.Struct({
+      count: Schema.Finite,
+      roster: Schema.Record(Schema.String, Schema.String),
+    })
+
+    const strictThread = defineThread({
+      kind: 'strict.counter',
+      shape: StrictState,
+      initialState: () => ({ count: 0, roster: {} }),
+      step: (state) => state,
+      effects: () => [],
+    })
+
+    const strictDef = { kind: 'strict.counter', name: 'counter', version: '1.0.0' } as const
+
+    const mod = defineRuntimeModule({
+      namespace: 'strict',
+      protocolVersion: '1.0.0',
+      threads: { 'strict.counter': strictThread },
+      definitions: [{ kind: 'strict.counter', name: 'counter', version: '1.0.0', value: {} }],
+    })
+
+    const writer = createLooms({
+      modules: [mod],
+      store,
+      snapshotStore: snapshots,
+      snapshotEvery: 1,
+    })
+
+    const { runId, threadId } = await writer.start(strictDef, {})
+    await writer.stop()
+
+    const saved = await Effect.runPromise(snapshots.loadLatest(runId))
+    expect(saved._tag).toBe('Some')
+
+    if (saved._tag !== 'Some') {
+      return
+    }
+
+    const existingThread = saved.value.state.threads[threadId]
+    expect(existingThread).toBeDefined()
+
+    if (!existingThread) {
+      return
+    }
+
+    const staleState = {
+      ...saved.value.state,
+      threads: {
+        ...saved.value.state.threads,
+        [threadId]: { ...existingThread, state: { count: 0 } },
+      },
+    }
+
+    await Effect.runPromise(
+      snapshots.save({
+        ...saved.value,
+        state: staleState,
+        stateHash: hashRunState(staleState),
+      }),
+    )
+
+    const observations: RuntimeObservation[] = []
+
+    const reader = createLooms({
+      modules: [mod],
+      store,
+      snapshotStore: snapshots,
+      onStaleSnapshot: 'fail',
+      observer: { observe: (event) => void observations.push(event) },
+    })
+
+    let caught: unknown
+
+    try {
+      await reader.getRun(runId)
+    } catch (err) {
+      caught = err
+    }
+
+    expect(caught).toBeInstanceOf(StaleSnapshotError)
+
+    if (caught instanceof StaleSnapshotError) {
+      expect(caught.runId).toBe(runId)
+      expect(caught.cursor).toBe(saved.value.cursor)
+      expect(caught.threadId).toBe(threadId)
+      expect(caught.kind).toBe('strict.counter')
+      expect(caught.reason).toContain('roster')
+      expect(caught.trimmedHead).toBeUndefined()
+      expect(caught.message).toContain('Stale snapshot')
+      expect(caught.message).toContain('roster')
+    }
+
+    expect(
+      observations.some((obs) => obs.type === 'snapshot.load' && obs.outcome === 'stale'),
+    ).toBe(true)
+
+    await reader.stop()
+  })
+
+  test('stale snapshot with trimmed event log fails with StaleSnapshotError naming trimmedHead', async () => {
+    const store = await Effect.runPromise(makeMemoryEventStore)
+    const snapshots = await Effect.runPromise(makeMemorySnapshotStore)
+
+    const TrimmedState = Schema.Struct({
+      count: Schema.Finite,
+      requiredField: Schema.String,
+    })
+
+    const trimmedThread = defineThread({
+      kind: 'trimmed.counter',
+      shape: TrimmedState,
+      initialState: () => ({ count: 0, requiredField: 'present' }),
+      step: (state) => state,
+      effects: () => [],
+    })
+
+    const trimmedDef = { kind: 'trimmed.counter', name: 'counter', version: '1.0.0' } as const
+
+    const mod = defineRuntimeModule({
+      namespace: 'trimmed',
+      protocolVersion: '1.0.0',
+      threads: { 'trimmed.counter': trimmedThread },
+      definitions: [{ kind: 'trimmed.counter', name: 'counter', version: '1.0.0', value: {} }],
+    })
+
+    const writer = createLooms({
+      modules: [mod],
+      store,
+      snapshotStore: snapshots,
+      snapshotEvery: 1,
+    })
+
+    const { runId, threadId } = await writer.start(trimmedDef, {})
+    await writer.stop()
+
+    const saved = await Effect.runPromise(snapshots.loadLatest(runId))
+    expect(saved._tag).toBe('Some')
+
+    if (saved._tag !== 'Some') {
+      return
+    }
+
+    const existingThread = saved.value.state.threads[threadId]
+    expect(existingThread).toBeDefined()
+
+    if (!existingThread) {
+      return
+    }
+
+    const staleState = {
+      ...saved.value.state,
+      threads: {
+        ...saved.value.state.threads,
+        [threadId]: { ...existingThread, state: { count: 0 } },
+      },
+    }
+
+    await Effect.runPromise(
+      snapshots.save({
+        ...saved.value,
+        state: staleState,
+        stateHash: hashRunState(staleState),
+      }),
+    )
+
+    // Trim the entire log behind the stale snapshot so replay cannot recover from seq 1.
+    await Effect.runPromise(store.trim!(runId, saved.value.cursor + 1))
+
+    const reader = createLooms({
+      modules: [mod],
+      store,
+      snapshotStore: snapshots,
+      onStaleSnapshot: 'replay',
+    })
+
+    let caught: unknown
+
+    try {
+      await reader.getRun(runId)
+    } catch (err) {
+      caught = err
+    }
+
+    expect(caught).toBeInstanceOf(StaleSnapshotError)
+
+    if (caught instanceof StaleSnapshotError) {
+      expect(caught.runId).toBe(runId)
+      expect(caught.kind).toBe('trimmed.counter')
+      expect(caught.reason).toContain('requiredField')
+      expect(caught.trimmedHead).toBe(saved.value.cursor + 1)
+      expect(caught.message).toContain(`trimmed at seq ${saved.value.cursor + 1}`)
+    }
+
+    await reader.stop()
   })
 })

@@ -12,14 +12,42 @@ import {
   type ThreadDefinition,
 } from '@looms/core'
 
-import type { ScheduleDefinition, ScheduleMisfire, ScheduleOverlap } from './definitions'
-import { ScheduleStartSchema } from './definitions'
+import {
+  ScheduleMisfireSchema,
+  ScheduleOverlapSchema,
+  ScheduleStartSchema,
+  type ScheduleDefinition,
+  type ScheduleMisfire,
+  type ScheduleOverlap,
+} from './definitions'
 import { fireEffect, fireInputOf, planEffect, planInputOf } from './effects'
 import { ScheduleUpdatedPayloadSchema } from './events'
 import { scheduleModule } from './scope'
-import { specRejection, type ScheduleSpec } from './specs'
+import { ScheduleSpecSchema, specRejection, type ScheduleSpec } from './specs'
 
 const PENDING_TRIGGER_CAP = 32
+
+export const ScheduleStateSchema = Schema.Struct({
+  spec: Schema.NullOr(ScheduleSpecSchema),
+  input: Schema.NullOr(Schema.Json),
+  endAt: Schema.NullOr(Schema.Finite),
+  maxFires: Schema.NullOr(Schema.Finite),
+  startAt: Schema.NullOr(Schema.Finite),
+  paused: Schema.Boolean,
+  retired: Schema.Boolean,
+  generation: Schema.Finite,
+  nextAt: Schema.NullOr(Schema.Finite),
+  fireCount: Schema.Finite,
+  lastFiredRunId: Schema.NullOr(Schema.String),
+  pendingTriggers: Schema.Array(Schema.String),
+  done: Schema.Boolean,
+  invalid: Schema.NullOr(Schema.String),
+  rejection: Schema.NullOr(Schema.String),
+  misfire: ScheduleMisfireSchema,
+  overlap: ScheduleOverlapSchema,
+  definitionName: Schema.String,
+  definitionVersion: Schema.String,
+})
 
 export interface ScheduleState {
   readonly spec: ScheduleSpec | null
@@ -52,6 +80,7 @@ export function createScheduleThread(
 ): ThreadDefinition<ScheduleState> {
   return scheduleModule.thread({
     kind: 'schedule',
+    shape: ScheduleStateSchema,
     input: ScheduleStartSchema,
     forgetsCompletedEffects: true,
     initialState: (ctx) => {
@@ -244,7 +273,7 @@ export function createScheduleThread(
           invoke(
             fireEffect,
             fireInputOf(armed, state.nextAt ?? 0, true, triggerId),
-            `manual:${String(triggerId)}`,
+            `manual:${triggerId}`,
           ),
         )
       }

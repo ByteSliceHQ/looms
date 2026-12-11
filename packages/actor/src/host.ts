@@ -19,6 +19,7 @@ import {
   isLoomsApiPath,
   type Authorize,
   type RunSignalOptions,
+  type StaleSnapshotPolicy,
   type StartResult,
   type StartRunArgs,
   type RuntimeObserver,
@@ -75,6 +76,8 @@ export interface LocalActorHostOptions<
   /** Encrypts what a run holds before it is stored. See `secretSealer`. */
   readonly secretSealer?: SecretSealer
   readonly snapshotStore?: SnapshotStore
+  /** See `CreateRuntimeOptions.onStaleSnapshot`. */
+  readonly onStaleSnapshot?: StaleSnapshotPolicy
   readonly snapshotEvery?: number
   readonly maxWakeIterations?: number
   readonly trimAfterSnapshot?: {
@@ -166,6 +169,7 @@ export function createLocalActorHost<
           secretProvider: options.secretProvider,
           secretSealer: options.secretSealer,
           snapshotStore: options.snapshotStore,
+          onStaleSnapshot: options.onStaleSnapshot,
           snapshotEvery: options.snapshotEvery,
           maxWakeIterations: options.maxWakeIterations,
           trimAfterSnapshot: options.trimAfterSnapshot,

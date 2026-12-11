@@ -15,7 +15,7 @@ import {
 
 import type { InboxDefinition } from './definitions'
 import { agentModule } from './scope'
-import { attachmentsField, userLine } from './types'
+import { attachmentsField, InboxStateSchema, userLine } from './types'
 import type {
   InboxActiveTurn,
   InboxClosure,
@@ -80,8 +80,9 @@ function close(messageId: string, status: InboxTurnStatus, error?: string): Inbo
 export function createInboxThread(
   definitions: DefinitionStore<InboxDefinition>,
 ): ThreadDefinition<InboxState> {
-  return agentModule.thread<InboxState>({
+  return agentModule.thread({
     kind: 'inbox',
+    shape: InboxStateSchema,
     initialState: (ctx) => {
       const definition = definitions.get(ctx.definitionName, ctx.definitionVersion)
       return {
