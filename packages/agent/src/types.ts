@@ -2,6 +2,8 @@ import { Effect, Option, Predicate, Schema } from 'effect'
 
 import {
   DEFAULT_DEFINITION_VERSION,
+  EventInputSchema,
+  RuntimeEffectSchema,
   type EventInput,
   type JsonValue,
   type RuntimeEffect,
@@ -138,10 +140,27 @@ export const ThreadStartedPayloadSchema = Schema.Struct({
   input: Schema.optional(Schema.Unknown),
 })
 
+export const PendingEffectToolSchema = Schema.Struct({
+  toolCallId: Schema.String,
+  name: Schema.String,
+})
+
 export interface PendingEffectTool {
   toolCallId: string
   name: string
 }
+
+export const AgentPendingSpawnSchema = Schema.Struct({
+  childThreadId: Schema.String,
+  kind: Schema.String,
+  definitionName: Schema.String,
+  definitionVersion: Schema.String,
+  toolCallId: Schema.String,
+  input: Schema.Json,
+  depth: Schema.optional(Schema.Finite),
+  childRunId: Schema.optional(Schema.String),
+  toolName: Schema.optional(Schema.String),
+})
 
 export interface AgentPendingSpawn {
   readonly childThreadId: string
@@ -157,16 +176,63 @@ export interface AgentPendingSpawn {
   readonly toolName?: string
 }
 
+export const AgentPendingEffectsSchema = Schema.Struct({
+  toolCallId: Schema.String,
+  effects: Schema.mutable(Schema.Array(RuntimeEffectSchema)),
+  waitOn: Schema.optional(
+    Schema.Struct({
+      type: Schema.Union([Schema.String, Schema.Array(Schema.String)]),
+      match: Schema.optional(Schema.Json),
+    }),
+  ),
+})
+
 export interface AgentPendingEffects {
   readonly toolCallId: string
   readonly effects: RuntimeEffect[]
   readonly waitOn?: { type: string | readonly string[]; match?: JsonValue }
 }
 
+export const AgentPendingEmitSchema = Schema.Struct({
+  id: Schema.String,
+  event: EventInputSchema,
+})
+
 export interface AgentPendingEmit {
   readonly id: string
   readonly event: EventInput
 }
+
+export const AgentStateSchema = Schema.Struct({
+  definitionName: Schema.optional(Schema.String),
+  definitionVersion: Schema.optional(Schema.String),
+  lines: Schema.mutable(Schema.Array(MessageSchema)),
+  pendingToolCalls: Schema.mutable(Schema.Array(ToolCallSchema)),
+  executingToolCalls: Schema.mutable(Schema.Array(ToolCallSchema)),
+  pendingSpawns: Schema.mutable(Schema.Array(AgentPendingSpawnSchema)),
+  pendingEffects: Schema.mutable(Schema.Array(AgentPendingEffectsSchema)),
+  pendingEmits: Schema.mutable(Schema.Array(AgentPendingEmitSchema)),
+  needsLlmCall: Schema.Boolean,
+  turn: Schema.Finite,
+  maxTurns: Schema.Finite,
+  depth: Schema.Finite,
+  structuredOutput: Schema.optional(Schema.NullOr(Schema.Json)),
+  alreadyCompactedTurns: Schema.optional(Schema.mutable(Schema.Array(Schema.Finite))),
+  lastInputTokens: Schema.optional(Schema.Finite),
+  closesAt: Schema.optional(Schema.Finite),
+  closing: Schema.optional(Schema.Boolean),
+  pendingSteer: Schema.NullOr(MessageSchema),
+  input: Schema.Json,
+  output: Schema.NullOr(Schema.Json),
+  pendingEffectTools: Schema.Record(Schema.String, PendingEffectToolSchema),
+  consumedSteerMessageIds: Schema.mutable(Schema.Array(Schema.String)),
+  abandonedChildThreadIds: Schema.optional(Schema.mutable(Schema.Array(Schema.String))),
+  abandonedChildRunIds: Schema.optional(Schema.mutable(Schema.Array(Schema.String))),
+  awaitingReply: Schema.optional(Schema.mutable(Schema.Array(Schema.String))),
+  deferWake: Schema.optional(Schema.Boolean),
+  midCallMessages: Schema.optional(Schema.mutable(Schema.Array(MessageSchema))),
+  turnsBeforeMessage: Schema.optional(Schema.Finite),
+})
 
 export interface AgentState {
   definitionName?: string
@@ -224,8 +290,19 @@ export interface AgentState {
   turnsBeforeMessage?: number
 }
 
-export type AgentMessageDelivery = 'steer' | 'followUp' | 'nextTurn'
-export type InboxTurnStatus = 'completed' | 'failed' | 'cancelled'
+export const AgentMessageDeliverySchema = Schema.Literals(['steer', 'followUp', 'nextTurn'])
+export type AgentMessageDelivery = Schema.Schema.Type<typeof AgentMessageDeliverySchema>
+
+export const InboxTurnStatusSchema = Schema.Literals(['completed', 'failed', 'cancelled'])
+export type InboxTurnStatus = Schema.Schema.Type<typeof InboxTurnStatusSchema>
+
+export const InboxMessageSchema = Schema.Struct({
+  messageId: Schema.String,
+  text: Schema.String,
+  attachments: Schema.optional(Schema.Array(AttachmentSchema)),
+  delivery: Schema.optional(AgentMessageDeliverySchema),
+  steeredIntoMessageId: Schema.optional(Schema.String),
+})
 
 export interface InboxMessage {
   readonly messageId: string
@@ -235,6 +312,13 @@ export interface InboxMessage {
   readonly steeredIntoMessageId?: string
 }
 
+export const InboxActiveTurnSchema = Schema.Struct({
+  messageId: Schema.String,
+  childThreadId: Schema.String,
+  text: Schema.String,
+  attachments: Schema.optional(Schema.Array(AttachmentSchema)),
+})
+
 export interface InboxActiveTurn {
   readonly messageId: string
   readonly childThreadId: string
@@ -242,11 +326,33 @@ export interface InboxActiveTurn {
   readonly attachments?: readonly Attachment[]
 }
 
+export const InboxClosureSchema = Schema.Struct({
+  messageId: Schema.String,
+  status: InboxTurnStatusSchema,
+  error: Schema.optional(Schema.String),
+})
+
 export interface InboxClosure {
   readonly messageId: string
   readonly status: InboxTurnStatus
   readonly error?: string
 }
+
+export const InboxStateSchema = Schema.Struct({
+  definitionName: Schema.String,
+  definitionVersion: Schema.String,
+  pendingMessages: Schema.mutable(Schema.Array(InboxMessageSchema)),
+  nextTurnMessages: Schema.mutable(Schema.Array(InboxMessageSchema)),
+  processedMessageIds: Schema.mutable(Schema.Array(Schema.String)),
+  activeTurn: Schema.NullOr(InboxActiveTurnSchema),
+  pendingSteerDeliveries: Schema.mutable(Schema.Array(InboxMessageSchema)),
+  pendingClosures: Schema.mutable(Schema.Array(InboxClosureSchema)),
+  lastSequence: Schema.Finite,
+  idleTimeoutMs: Schema.Finite,
+  idleDeadlineAt: Schema.NullOr(Schema.Finite),
+  parked: Schema.Boolean,
+  cancelling: Schema.Boolean,
+})
 
 export interface InboxState {
   readonly definitionName: string

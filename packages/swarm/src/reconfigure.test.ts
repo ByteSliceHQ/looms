@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 
-import { Effect } from 'effect'
+import { Effect, Predicate } from 'effect'
 
 import {
   agent,
@@ -12,7 +12,11 @@ import {
 import {
   createEvent,
   foldRun,
+  hashRunState,
   makeDefinitionStore,
+  makeMemoryEventStore,
+  makeMemorySnapshotStore,
+  StaleSnapshotError,
   stringifyJson,
   typeIds,
   type DefinitionResolver,
@@ -916,5 +920,120 @@ describe('swarm reconfigure', () => {
     })
 
     expect(thread.step(invalidState, validEvent, ctx)).toBe(invalidState)
+  })
+
+  test('detects pre-reconfigure swarm snapshots missing roster under replay and fail policies', async () => {
+    const store = await Effect.runPromise(makeMemoryEventStore)
+    const snapshots = await Effect.runPromise(makeMemorySnapshotStore)
+    const board = createMemoryBoard()
+
+    const alpha = defineAgent({
+      name: 'alpha',
+      instructions: 'alpha',
+      runTurn: () => ({ message: { role: 'assistant', content: 'ok' }, done: true, output: 'ok' }),
+    })
+
+    const desk = defineSwarm({
+      name: 'desk',
+      pollIntervalMs: null,
+      members: [{ name: 'alpha', agent: alpha, channels: ['inbox'] }],
+    })
+
+    const modules = () => [
+      agent({ definitions: [alpha] }),
+      swarm({ definitions: [desk], board: () => board }),
+    ]
+
+    const first = createLooms({
+      modules: modules(),
+      store,
+      snapshotStore: snapshots,
+      snapshotEvery: 1,
+    })
+
+    const { runId, threadId } = await first.start(desk, { board: 'desk-board' })
+    await first.stop()
+
+    // Simulate a persisted pre-0.37.0 swarm snapshot without roster/instructions/pollIntervalMs/revision.
+    const saved = await Effect.runPromise(snapshots.loadLatest(runId))
+    expect(saved._tag).toBe('Some')
+
+    if (saved._tag !== 'Some') {
+      return
+    }
+
+    const thread = saved.value.state.threads[threadId]
+    expect(thread).toBeDefined()
+    expect(Predicate.isObject(thread?.state)).toBe(true)
+
+    if (!thread || !Predicate.isObject(thread.state)) {
+      return
+    }
+
+    const {
+      roster: _roster,
+      instructions: _instructions,
+      pollIntervalMs: _pollIntervalMs,
+      revision: _revision,
+      ...legacySwarmState
+    } = thread.state
+
+    const staleRunState = {
+      ...saved.value.state,
+      threads: {
+        ...saved.value.state.threads,
+        [threadId]: { ...thread, state: legacySwarmState },
+      },
+    }
+
+    await Effect.runPromise(
+      snapshots.save({
+        ...saved.value,
+        state: staleRunState,
+        stateHash: hashRunState(staleRunState),
+      }),
+    )
+
+    // Strict mode fails clearly with StaleSnapshotError instead of TypeError on Object.values(state.roster).
+    const strict = createLooms({
+      modules: modules(),
+      store,
+      snapshotStore: snapshots,
+      onStaleSnapshot: 'fail',
+    })
+
+    let caught: unknown
+
+    try {
+      await strict.signal(runId, [nudge()])
+    } catch (err) {
+      caught = err
+    }
+
+    expect(caught).toBeInstanceOf(StaleSnapshotError)
+
+    if (caught instanceof StaleSnapshotError) {
+      expect(caught.kind).toBe('swarm')
+      expect(caught.reason).toContain('roster')
+    }
+
+    await strict.stop()
+
+    // Default replay mode discards the stale snapshot, replays the log, and nudges cleanly.
+    const recovered = createLooms({
+      modules: modules(),
+      store,
+      snapshotStore: snapshots,
+    })
+
+    const nextState = await recovered.signal(runId, [nudge()])
+    const restoredThread = nextState.threads[threadId]
+    expect(Predicate.isObject(restoredThread?.state)).toBe(true)
+
+    if (Predicate.isObject(restoredThread?.state)) {
+      expect(Predicate.isObject(restoredThread.state.roster)).toBe(true)
+    }
+
+    await recovered.stop()
   })
 })

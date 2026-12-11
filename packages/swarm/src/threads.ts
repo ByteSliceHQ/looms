@@ -9,9 +9,10 @@ import {
   type ThreadDefinition,
 } from '@looms/core'
 
-import { channelMatches, type BoardEvent } from './board'
+import { BoardEventSchema, channelMatches, type BoardEvent } from './board'
 import {
   DEFAULT_ACTIVATION_RETRIES,
+  SwarmMemberConfigSchema,
   SwarmStartSchema,
   swarmMembersError,
   swarmPollIntervalError,
@@ -25,6 +26,18 @@ import { swarmModule } from './scope'
 
 /** Board events a member can have queued. Older ones are dropped and counted. */
 export const INBOX_LIMIT = 50
+
+export const SwarmMemberStateSchema = Schema.Struct({
+  activations: Schema.Finite,
+  inbox: Schema.Array(BoardEventSchema),
+  batch: Schema.NullOr(Schema.Array(BoardEventSchema)),
+  runId: Schema.NullOr(Schema.String),
+  delivered: Schema.Array(BoardEventSchema),
+  failures: Schema.Finite,
+  restUntil: Schema.NullOr(Schema.Finite),
+  dropped: Schema.Finite,
+  lastError: Schema.NullOr(Schema.String),
+})
 
 export interface SwarmMemberState {
   /** How many times this member has been woken. */
@@ -45,6 +58,28 @@ export interface SwarmMemberState {
   readonly dropped: number
   readonly lastError: string | null
 }
+
+export const SwarmStateSchema = Schema.Struct({
+  generation: Schema.Finite,
+  definitionName: Schema.String,
+  definitionVersion: Schema.String,
+  board: Schema.String,
+  cursor: Schema.NullOr(Schema.String),
+  pulls: Schema.Finite,
+  pullFailures: Schema.Finite,
+  pullNow: Schema.Boolean,
+  nextPullAt: Schema.NullOr(Schema.Finite),
+  dirty: Schema.Boolean,
+  roster: Schema.Record(Schema.String, SwarmMemberConfigSchema),
+  instructions: Schema.NullOr(Schema.String),
+  pollIntervalMs: Schema.NullOr(Schema.Finite),
+  revision: Schema.NullOr(Schema.String),
+  members: Schema.Record(Schema.String, SwarmMemberStateSchema),
+  paused: Schema.Boolean,
+  stopped: Schema.Boolean,
+  invalid: Schema.NullOr(Schema.String),
+  halted: Schema.Boolean,
+})
 
 export interface SwarmState {
   /** Counts the swarm's starts in this run, from 1. `restart()` begins the next one. */
@@ -342,6 +377,7 @@ export function createSwarmThread(
 ): ThreadDefinition<SwarmState> {
   return swarmModule.thread({
     kind: 'swarm',
+    shape: SwarmStateSchema,
     input: SwarmStartSchema,
     forgetsCompletedEffects: true,
     // A failed activation is recorded on its member, and the swarm goes on.

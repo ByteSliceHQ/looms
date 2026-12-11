@@ -17,6 +17,7 @@ export {
   type RunSignalOptions,
   type RunOperationalStatus,
   type RegisteredDefinition,
+  type StaleSnapshotPolicy,
   type StartRunArgs,
   type WakeError,
   type WakeScheduler,

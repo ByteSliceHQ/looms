@@ -25,6 +25,7 @@ import {
   type EffectWorker,
   type LoomsRuntime,
   type RunSignalOptions,
+  type StaleSnapshotPolicy,
   type StartResult,
   type StartRunArgs,
   type RuntimeObserver,
@@ -59,6 +60,8 @@ export interface LoomsDurableObjectConfig {
   /** Content-addressed store for event and snapshot JSON over the inline byte limits. */
   readonly blobs?: BlobStore
   readonly snapshotEvery?: number
+  /** See `CreateRuntimeOptions.onStaleSnapshot`. */
+  readonly onStaleSnapshot?: StaleSnapshotPolicy
   readonly maxWakeIterations?: number
   /**
    * How far ahead the alarm is kept while in-process effects run, in milliseconds. If the isolate
@@ -155,6 +158,7 @@ export abstract class LoomsDurableObject<Env = unknown> extends DurableObject<En
         secretProvider: config.secretProvider,
         secretSealer: config.secretSealer,
         snapshotEvery: config.snapshotEvery,
+        onStaleSnapshot: config.onStaleSnapshot,
         maxWakeIterations: config.maxWakeIterations,
         livenessLeaseMs: config.livenessLeaseMs,
         maxPendingRunOperations: config.maxPendingRunOperations,

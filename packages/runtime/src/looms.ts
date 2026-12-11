@@ -38,6 +38,7 @@ import {
   type LoomsRuntime,
   type RunSignalOptions,
   type RunOperationalStatus,
+  type StaleSnapshotPolicy,
   type StartRunArgs,
   type WakeScheduler,
   type WorkerCallbackInput,
@@ -81,6 +82,12 @@ export interface CreateLoomsOptions<Fields extends RunAttributeFields = RunAttri
   readonly snapshotEvery?: number
   /** Defaults to the EventStore's attached store (S2) or an in-memory SnapshotStore. */
   readonly snapshotStore?: SnapshotStore
+  /**
+   * How to handle a persisted snapshot whose thread state no longer matches the thread's
+   * declared `shape` schema. Default `'replay'`; set `'fail'` to raise `StaleSnapshotError`.
+   * See `CreateRuntimeOptions.onStaleSnapshot`.
+   */
+  readonly onStaleSnapshot?: StaleSnapshotPolicy
   /**
    * Content-addressed store for JSON values that would exceed the 1 MiB event limit or the
    * 8 MiB snapshot limit. Reads resolve references before folds, projections, and callers see them.
@@ -276,6 +283,7 @@ export function createLooms(options: CreateLoomsOptions = {}): Looms {
             snapshotStore: options.blobStore
               ? snapshotStoreOf(store)
               : (options.snapshotStore ?? snapshotStoreOf(store)),
+            onStaleSnapshot: options.onStaleSnapshot,
             trimAfterSnapshot: options.trimAfterSnapshot,
             runCacheSize: options.runCacheSize,
             scheduler: options.scheduler,

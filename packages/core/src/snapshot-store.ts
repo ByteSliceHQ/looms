@@ -29,6 +29,43 @@ export class SnapshotStoreError extends Data.TaggedError('SnapshotStoreError')<{
   }
 }
 
+/**
+ * A persisted snapshot's thread state no longer matches the current thread's `shape` schema.
+ *
+ * Raised immediately when `onStaleSnapshot` is `'fail'`, or when `'replay'` cannot recover
+ * because the event log was trimmed behind the stale snapshot.
+ */
+export class StaleSnapshotError extends Data.TaggedError('StaleSnapshotError')<{
+  readonly runId: string
+  readonly cursor: number
+  readonly threadId: string
+  readonly kind: string
+  readonly reason: string
+  readonly trimmedHead?: number
+  readonly message: string
+}> {
+  constructor(args: {
+    readonly runId: string
+    readonly cursor: number
+    readonly threadId: string
+    readonly kind: string
+    readonly reason: string
+    readonly trimmedHead?: number
+  }) {
+    const trimmed =
+      args.trimmedHead !== undefined
+        ? ` (and the event log was trimmed at seq ${args.trimmedHead}, so it cannot be replayed from seq 1)`
+        : ''
+
+    super({
+      ...args,
+      message: `Stale snapshot for run "${args.runId}" at cursor ${args.cursor} (thread "${args.threadId}", kind "${args.kind}"): ${args.reason}${trimmed}`,
+    })
+
+    this.name = 'StaleSnapshotError'
+  }
+}
+
 export interface SnapshotStore {
   readonly loadLatest: (
     runId: string,

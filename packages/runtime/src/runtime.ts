@@ -90,6 +90,7 @@ export type {
   LoomsRuntime,
   RunSignalOptions,
   RunOperationalStatus,
+  StaleSnapshotPolicy,
   StartResult,
   StartRunArgs,
   WakeError,
@@ -227,6 +228,7 @@ export function createRuntime<const TModules extends readonly AnyRuntimeModule[]
   const repository = createRuntimeRepository({
     registry,
     snapshotStore,
+    onStaleSnapshot: options.onStaleSnapshot,
     trimAfterSnapshot,
     keepSnapshots,
     runCache,

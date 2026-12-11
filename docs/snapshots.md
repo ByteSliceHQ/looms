@@ -43,6 +43,13 @@ projections cannot be rebuilt from it.
 
 Snapshot failures are swallowed; the log stays authoritative.
 
+### Stale snapshot validation (`onStaleSnapshot`)
+
+On cold start, each thread's snapshotted `state` is validated against its declared `shape` schema (when the thread defines one). When a persisted snapshot no longer matches the current schema (for example after upgrading a module whose state gained a required field), `onStaleSnapshot` controls what happens:
+
+- `'replay'` _(default)_ — logs a warning with the exact schema mismatch, emits a `snapshot.load` observation with `outcome: 'stale'`, discards the snapshot, and replays the event log from `seq 1` (writing a fresh snapshot on next park). If the event log was trimmed behind the snapshot and cannot be replayed, recovery fails with `StaleSnapshotError` (including `trimmedHead`).
+- `'fail'` — fails immediately on cold start with `StaleSnapshotError` (`runId`, `cursor`, `threadId`, `kind`, `reason`) without replaying the event log.
+
 ### Providers
 
 - `makeMemorySnapshotStore` — default when nothing is attached.

@@ -20,7 +20,7 @@ export type RuntimeObservation =
       readonly runId: string
       readonly at: number
       readonly latencyMs: number
-      readonly outcome: 'ok' | 'miss' | 'error'
+      readonly outcome: 'ok' | 'miss' | 'stale' | 'error'
       readonly cursor?: number
     }
   | {
