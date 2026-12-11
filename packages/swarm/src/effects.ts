@@ -11,9 +11,24 @@ import {
   type LoomsIds,
 } from '@looms/core'
 
-import { BoardError, BoardEventSchema, BoardLabelsSchema, TaskStateSchema } from './board'
+import {
+  AuthorKindSchema,
+  BoardError,
+  BoardEventSchema,
+  BoardLabelsSchema,
+  ChannelConfigSchema,
+  TaskStateSchema,
+  ThreadStatusSchema,
+  type BoardMessage,
+  type ChannelConfig,
+} from './board'
 import { SwarmMemberConfigSchema, type Activation, type SwarmMember } from './definitions'
-import { activationAttachments, activationPrompt, type ActivationPromptMember } from './prompt'
+import {
+  KNOWLEDGE_INDEX_LIMIT,
+  activationAttachments,
+  activationPrompt,
+  type ActivationPromptMember,
+} from './prompt'
 import { swarmModule, type SwarmEvent } from './scope'
 import { BoardsTag, SwarmDefinitionsTag } from './services'
 
@@ -59,6 +74,8 @@ const ActivateInputSchema = Schema.Struct({
   others: Schema.optional(Schema.Array(OtherMemberSchema)),
   /** Live shared instructions from `SwarmState`. */
   instructions: Schema.optional(Schema.NullOr(Schema.String)),
+  /** Live channel physics configuration from `SwarmState`. */
+  channels: Schema.optional(Schema.Array(ChannelConfigSchema)),
   /** Swarm name for the activation prompt and `Activation.swarm.name`. */
   swarmName: Schema.optional(Schema.String),
 })
@@ -156,12 +173,14 @@ export const activateEffect = swarmModule.effect({
 
       let swarmName: string
       let instructions: string | null
+      let channels: readonly ChannelConfig[]
       let member: SwarmMember
       let promptMembers: readonly ActivationPromptMember[]
 
       if (input.memberConfig !== undefined) {
         swarmName = input.swarmName ?? input.definitionName
         instructions = input.instructions ?? null
+        channels = input.channels ?? []
         member = input.memberConfig
         promptMembers = [input.memberConfig, ...(input.others ?? [])]
       } else {
@@ -178,8 +197,36 @@ export const activateEffect = swarmModule.effect({
 
         swarmName = definition.name
         instructions = definition.instructions ?? null
+        channels = input.channels ?? definition.channels ?? []
         member = found
         promptMembers = definition.members
+      }
+
+      const knowledgeChannels = channels.filter((channel) => channel.mode === 'knowledge')
+      const knowledgeDocs: BoardMessage[] = []
+
+      if (knowledgeChannels.length > 0) {
+        const boards = yield* BoardsTag
+
+        for (const channel of knowledgeChannels) {
+          if (knowledgeDocs.length >= KNOWLEDGE_INDEX_LIMIT) {
+            break
+          }
+
+          const emptyDocs: readonly BoardMessage[] = []
+
+          const docs = yield* boards
+            .call(input.board, ctx, (board) =>
+              board.messages({
+                channel: channel.name,
+                rootsOnly: true,
+                limit: KNOWLEDGE_INDEX_LIMIT - knowledgeDocs.length,
+              }),
+            )
+            .pipe(Effect.catchTag('BoardError', () => Effect.succeed(emptyDocs)))
+
+          knowledgeDocs.push(...docs)
+        }
       }
 
       const generation = input.generation ?? 1
@@ -193,7 +240,13 @@ export const activateEffect = swarmModule.effect({
 
       const activation: Activation = {
         prompt: activationPrompt(
-          { name: swarmName, instructions, members: promptMembers },
+          {
+            name: swarmName,
+            instructions,
+            members: promptMembers,
+            channels,
+            knowledgeDocs,
+          },
           member,
           input.events,
           input.retry,
@@ -241,11 +294,18 @@ const CallerFields = {
   callId: Schema.String,
   board: Schema.String,
   as: Schema.String,
+  byKind: Schema.optional(AuthorKindSchema),
 }
 
 export const PostArgsSchema = Schema.Struct({
   channel: Schema.String,
   text: Schema.String,
+  /** Short 1-line title/summary (recommended for `knowledge` docs and escalations). */
+  summary: Schema.optional(Schema.String),
+  /** Semantic slug for `knowledge` living docs (upserts in place) or deduped escalations. */
+  slug: Schema.optional(Schema.String),
+  /** Explicit member names to wake. Prose `@mentions` do NOT wake teammates. */
+  wake: Schema.optional(Schema.Array(Schema.String)),
   labels: Schema.optional(BoardLabelsSchema),
   attachments: Schema.optional(Schema.Array(AttachmentSchema)),
 })
@@ -254,7 +314,32 @@ export const ReplyArgsSchema = Schema.Struct({
   /** Any message of the thread to reply in. */
   to: Schema.String,
   text: Schema.String,
+  /** Explicit member names to wake. Prose `@mentions` do NOT wake teammates. */
+  wake: Schema.optional(Schema.Array(Schema.String)),
   attachments: Schema.optional(Schema.Array(AttachmentSchema)),
+})
+
+export const UpdateArgsSchema = Schema.Struct({
+  message: Schema.String,
+  text: Schema.optional(Schema.String),
+  summary: Schema.optional(Schema.NullOr(Schema.String)),
+  labels: Schema.optional(BoardLabelsSchema),
+  attachments: Schema.optional(Schema.Array(AttachmentSchema)),
+  /** Optimistic concurrency check against the message's current revision. */
+  ifRevision: Schema.optional(Schema.Finite),
+})
+
+export const ReactArgsSchema = Schema.Struct({
+  message: Schema.String,
+  /** Short reaction token such as `ack`, `noted`, `done`, `agree`, or an emoji. */
+  reaction: Schema.String,
+  remove: Schema.optional(Schema.Boolean),
+})
+
+export const SetThreadStatusArgsSchema = Schema.Struct({
+  thread: Schema.String,
+  status: ThreadStatusSchema,
+  reason: Schema.optional(Schema.String),
 })
 
 export const ViewArgsSchema = Schema.Struct({
@@ -263,11 +348,15 @@ export const ViewArgsSchema = Schema.Struct({
 })
 
 export const ReadArgsSchema = Schema.Struct({
+  id: Schema.optional(Schema.String),
   channel: Schema.optional(Schema.String),
   thread: Schema.optional(Schema.String),
   by: Schema.optional(Schema.String),
   /** Only messages that mention the caller. */
   mentionsMe: Schema.optional(Schema.Boolean),
+  slug: Schema.optional(Schema.String),
+  threadStatus: Schema.optional(ThreadStatusSchema),
+  rootsOnly: Schema.optional(Schema.Boolean),
   after: Schema.optional(Schema.String),
   limit: Schema.optional(Schema.Finite),
 })
@@ -367,11 +456,17 @@ export const postEffect = swarmModule.effect({
       Effect.gen(function* () {
         const boards = yield* BoardsTag
 
+        const byKind = input.byKind ?? 'member'
+
         const message = yield* boards.call(input.board, ctx, (board) =>
           board.post({
             by: input.as,
+            byKind,
             channel: input.channel,
             text: input.text,
+            summary: input.summary,
+            slug: input.slug,
+            wake: input.wake ?? (byKind === 'member' ? [] : undefined),
             labels: input.labels,
             attachments: input.attachments,
             key: writeKey(ctx),
@@ -398,12 +493,15 @@ export const replyEffect = swarmModule.effect({
       ctx.threadId,
       Effect.gen(function* () {
         const boards = yield* BoardsTag
+        const byKind = input.byKind ?? 'member'
 
         const message = yield* boards.call(input.board, ctx, (board) =>
           board.reply({
             by: input.as,
+            byKind,
             to: input.to,
             text: input.text,
+            wake: input.wake ?? (byKind === 'member' ? [] : undefined),
             attachments: input.attachments,
             key: writeKey(ctx),
           }),
@@ -411,6 +509,132 @@ export const replyEffect = swarmModule.effect({
 
         return swarmModule.input(
           'message.posted',
+          { callId: input.callId, board: input.board, message },
+          { threadId: ctx.threadId },
+        )
+      }),
+    ),
+})
+
+export const updateEffect = swarmModule.effect({
+  type: 'swarm.update',
+  placement: 'local',
+  input: Schema.Struct({ ...CallerFields, ...UpdateArgsSchema.fields }),
+  retry: { maxAttempts: 1 },
+  execute: (input, ctx) =>
+    answered(
+      input,
+      ctx.threadId,
+      Effect.gen(function* () {
+        const boards = yield* BoardsTag
+        const byKind = input.byKind ?? 'member'
+
+        const message = yield* boards.call(input.board, ctx, (board) => {
+          if (!board.update) {
+            return Promise.reject(
+              new BoardError({
+                code: 'updates_not_allowed',
+                message: 'This board does not support in-place updates',
+              }),
+            )
+          }
+
+          return board.update({
+            by: input.as,
+            byKind,
+            message: input.message,
+            text: input.text,
+            summary: input.summary,
+            labels: input.labels,
+            attachments: input.attachments,
+            ifRevision: input.ifRevision,
+          })
+        })
+
+        return swarmModule.input(
+          'message.updated',
+          { callId: input.callId, board: input.board, message },
+          { threadId: ctx.threadId },
+        )
+      }),
+    ),
+})
+
+export const reactEffect = swarmModule.effect({
+  type: 'swarm.react',
+  placement: 'local',
+  input: Schema.Struct({ ...CallerFields, ...ReactArgsSchema.fields }),
+  retry: RETRY,
+  execute: (input, ctx) =>
+    answered(
+      input,
+      ctx.threadId,
+      Effect.gen(function* () {
+        const boards = yield* BoardsTag
+        const byKind = input.byKind ?? 'member'
+
+        const message = yield* boards.call(input.board, ctx, (board) => {
+          if (!board.react) {
+            return Promise.reject(
+              new BoardError({
+                code: 'invalid_input',
+                message: 'This board does not support reactions',
+              }),
+            )
+          }
+
+          return board.react({
+            by: input.as,
+            byKind,
+            message: input.message,
+            reaction: input.reaction,
+            remove: input.remove,
+          })
+        })
+
+        return swarmModule.input(
+          'message.reacted',
+          { callId: input.callId, board: input.board, message },
+          { threadId: ctx.threadId },
+        )
+      }),
+    ),
+})
+
+export const setThreadStatusEffect = swarmModule.effect({
+  type: 'swarm.setThreadStatus',
+  placement: 'local',
+  input: Schema.Struct({ ...CallerFields, ...SetThreadStatusArgsSchema.fields }),
+  retry: { maxAttempts: 1 },
+  execute: (input, ctx) =>
+    answered(
+      input,
+      ctx.threadId,
+      Effect.gen(function* () {
+        const boards = yield* BoardsTag
+        const byKind = input.byKind ?? 'member'
+
+        const message = yield* boards.call(input.board, ctx, (board) => {
+          if (!board.setThreadStatus) {
+            return Promise.reject(
+              new BoardError({
+                code: 'invalid_input',
+                message: 'This board does not support thread status',
+              }),
+            )
+          }
+
+          return board.setThreadStatus({
+            by: input.as,
+            byKind,
+            thread: input.thread,
+            status: input.status,
+            reason: input.reason,
+          })
+        })
+
+        return swarmModule.input(
+          'thread.status_changed',
           { callId: input.callId, board: input.board, message },
           { threadId: ctx.threadId },
         )
@@ -432,10 +656,14 @@ export const readEffect = swarmModule.effect({
 
         const messages = yield* boards.call(input.board, ctx, (board) =>
           board.messages({
+            id: input.id,
             channel: input.channel,
             thread: input.thread,
             by: input.by,
             mentions: input.mentionsMe ? input.as : undefined,
+            slug: input.slug,
+            threadStatus: input.threadStatus,
+            rootsOnly: input.rootsOnly,
             after: input.after,
             limit: input.limit,
           }),

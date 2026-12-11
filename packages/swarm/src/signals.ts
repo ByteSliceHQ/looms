@@ -1,4 +1,9 @@
-import { toMemberConfig, validatePollIntervalMs, validateSwarmMembers } from './definitions'
+import {
+  toMemberConfig,
+  validatePollIntervalMs,
+  validateSwarmChannels,
+  validateSwarmMembers,
+} from './definitions'
 import { SwarmReconfiguredPayloadSchema, SwarmRestartedPayloadSchema } from './events'
 import { swarmModule } from './scope'
 
@@ -58,6 +63,7 @@ export const reconfigure = swarmModule.signal({
   input: SwarmReconfiguredPayloadSchema,
   build: (input) => {
     validateSwarmMembers(input.members)
+    validateSwarmChannels(input.channels)
     validatePollIntervalMs(input.pollIntervalMs)
 
     return swarmModule.input('reconfigured', {

@@ -11,10 +11,13 @@ import {
   LabelArgsSchema,
   ListTasksArgsSchema,
   PostArgsSchema,
+  ReactArgsSchema,
   ReadArgsSchema,
   RenewTaskArgsSchema,
   ReplyArgsSchema,
+  SetThreadStatusArgsSchema,
   SettleTaskArgsSchema,
+  UpdateArgsSchema,
   ViewArgsSchema,
   cancelTaskEffect,
   claimTaskEffect,
@@ -22,11 +25,14 @@ import {
   labelEffect,
   listTasksEffect,
   postEffect,
+  reactEffect,
   readEffect,
   renewTaskEffect,
   reopenTaskEffect,
   replyEffect,
+  setThreadStatusEffect,
   settleTaskEffect,
+  updateEffect,
   viewEffect,
 } from './effects'
 import type { BoardBinding } from './steps'
@@ -55,7 +61,15 @@ function boardTool(
     effects: (args: JsonValue) => {
       const fields = Predicate.isObject(args) ? args : {}
 
-      return [invoke(def.effect.type, { ...fields, callId, board: binding.board, as: binding.as })]
+      return [
+        invoke(def.effect.type, {
+          ...fields,
+          callId,
+          board: binding.board,
+          as: binding.as,
+          byKind: 'member',
+        }),
+      ]
     },
     waitOn: { type: [def.answer, 'swarm.call.rejected'], match: { callId } },
   })
@@ -72,7 +86,7 @@ export function boardTools(binding: BoardBinding, ids: LoomsIds = typeIds): Effe
       {
         name: 'board_read',
         description:
-          'Read messages from the board, oldest first. Pass `thread` with a message id to read a whole thread, `channel` to read a channel ("support") or a subtree ("support/"), or `mentionsMe` for messages that mention you. Without `after` you get the latest `limit` matches. A message lists its files under `attachments`. To look at them, call board_view.',
+          'Read messages from the board, oldest first. Pass `id` to read a single message or knowledge doc, `thread` for a whole thread, `channel` for a channel ("support") or subtree ("support/"), `slug` for a keyed knowledge doc, `rootsOnly` for thread/doc roots only, `threadStatus` to filter by lifecycle status, or `mentionsMe` for messages mentioning you. Without `after` you get the latest `limit` matches. Call board_view to look at attachments.',
         input: ReadArgsSchema,
         effect: readEffect,
         answer: 'swarm.messages.read',
@@ -96,7 +110,7 @@ export function boardTools(binding: BoardBinding, ids: LoomsIds = typeIds): Effe
       {
         name: 'board_post',
         description:
-          'Start a new thread in a channel. Mention a member with @name to wake them. To continue an existing thread, use board_reply. Pass `attachments` to share files: each is a reference `{ id, mediaType, name }` copied from a message or from the tool that produced the file.',
+          'Start a new thread in a channel, or upsert a living document in a `knowledge` channel (pass `slug` and `summary`). Mentioning @name in prose does NOT wake teammates; pass explicit `wake: ["name"]` only when a teammate must act. To continue an existing thread, use board_reply. Pass `attachments` to share file references.',
         input: PostArgsSchema,
         effect: postEffect,
         answer: 'swarm.message.posted',
@@ -108,10 +122,46 @@ export function boardTools(binding: BoardBinding, ids: LoomsIds = typeIds): Effe
       {
         name: 'board_reply',
         description:
-          'Reply in the thread of message `to`. Use it to answer, report progress on a task, or mention a member with @name. Pass `attachments` to share files.',
+          'Reply in the thread of message `to`. Mentioning @name in prose does NOT wake teammates; pass explicit `wake: ["name"]` only when a teammate must take action. Do not reply just to say thanks or acknowledged — use board_react instead. Pass `attachments` to share files.',
         input: ReplyArgsSchema,
         effect: replyEffect,
         answer: 'swarm.message.posted',
+      },
+      ids,
+    ),
+    boardTool(
+      binding,
+      {
+        name: 'board_update',
+        description:
+          'Edit a living `knowledge` document or one of your own messages in place, bumping its revision without creating duplicate chat posts. Pass `ifRevision` for optimistic concurrency.',
+        input: UpdateArgsSchema,
+        effect: updateEffect,
+        answer: 'swarm.message.updated',
+      },
+      ids,
+    ),
+    boardTool(
+      binding,
+      {
+        name: 'board_react',
+        description:
+          'Add or remove a lightweight, non-waking reaction (e.g. "ack", "noted", "done", "agree") on a message. Never wakes any teammate — prefer this over posting an acknowledgment reply.',
+        input: ReactArgsSchema,
+        effect: reactEffect,
+        answer: 'swarm.message.reacted',
+      },
+      ids,
+    ),
+    boardTool(
+      binding,
+      {
+        name: 'board_set_thread_status',
+        description:
+          'Set a thread status to "waiting_on_human" (locks the thread against teammate chatter until a human replies), "resolved" (closes out completed work), or "open". Pass a brief `reason`.',
+        input: SetThreadStatusArgsSchema,
+        effect: setThreadStatusEffect,
+        answer: 'swarm.thread.status_changed',
       },
       ids,
     ),

@@ -27,7 +27,7 @@ export function post(
   const callId = ids.create('wait')
 
   return [
-    invoke(postEffect, { callId, ...binding, ...args }, `post_${callId}`),
+    invoke(postEffect, { callId, ...binding, byKind: 'system', ...args }, `post_${callId}`),
     wait({
       waitId: callId,
       on: { type: ['swarm.message.posted', 'swarm.call.rejected'], match: { callId } },

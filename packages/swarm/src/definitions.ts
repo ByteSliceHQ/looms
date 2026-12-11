@@ -8,7 +8,7 @@ import {
   type JsonValue,
 } from '@looms/core'
 
-import { BoardEventSchema } from './board'
+import { BoardEventSchema, type ChannelConfig } from './board'
 
 const swarmKind = createKind('swarm')
 
@@ -168,6 +168,60 @@ export function validatePollIntervalMs(pollIntervalMs: number | null | undefined
   }
 }
 
+/** Return a validation error if any channel config is malformed or duplicated, or null when valid. */
+export function swarmChannelsError(
+  channels: readonly ChannelConfig[] | undefined,
+  swarmName?: string,
+): string | null {
+  if (!channels) {
+    return null
+  }
+
+  const seen = new Set<string>()
+
+  for (const channel of channels) {
+    if (channel.name.trim() === '') {
+      return 'Swarm channel name cannot be empty'
+    }
+
+    if (seen.has(channel.name)) {
+      return swarmName === undefined
+        ? `Swarm lists channel "${channel.name}" twice`
+        : `Swarm "${swarmName}" lists channel "${channel.name}" twice`
+    }
+
+    seen.add(channel.name)
+
+    if (
+      channel.maxPeerHops !== undefined &&
+      !(Number.isInteger(channel.maxPeerHops) && channel.maxPeerHops >= 0)
+    ) {
+      return `Swarm channel "${channel.name}" has maxPeerHops that is not a whole number`
+    }
+
+    if (
+      channel.maxWake !== undefined &&
+      !(Number.isInteger(channel.maxWake) && channel.maxWake >= 0)
+    ) {
+      return `Swarm channel "${channel.name}" has maxWake that is not a whole number`
+    }
+  }
+
+  return null
+}
+
+/** Throw if `channels` fails channel config validation. */
+export function validateSwarmChannels(
+  channels: readonly ChannelConfig[] | undefined,
+  swarmName?: string,
+): void {
+  const error = swarmChannelsError(channels, swarmName)
+
+  if (error !== null) {
+    throw new Error(error)
+  }
+}
+
 /** How often a member whose run failed is woken again for the same activity, unless it says. */
 export const DEFAULT_ACTIVATION_RETRIES = 2
 
@@ -178,6 +232,8 @@ export interface SwarmDefinition<TName extends string = string> extends Definiti
   readonly description?: string
   readonly input: typeof SwarmStartSchema
   readonly members: readonly SwarmMember[]
+  /** Optional channel physics configuration enforced on wake routing and surfaced in prompts. */
+  readonly channels?: readonly ChannelConfig[]
   /** Added to every member's activation prompt. */
   readonly instructions?: string
   /**
@@ -194,10 +250,12 @@ export function defineSwarm<TName extends string>(def: {
   readonly version?: string
   readonly description?: string
   readonly members: readonly SwarmMember[]
+  readonly channels?: readonly ChannelConfig[]
   readonly instructions?: string
   readonly pollIntervalMs?: number | null
 }): SwarmDefinition<TName> {
   validateSwarmMembers(def.members, def.name)
+  validateSwarmChannels(def.channels, def.name)
   validatePollIntervalMs(def.pollIntervalMs)
 
   return swarmKind.define({
