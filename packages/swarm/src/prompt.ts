@@ -1,7 +1,6 @@
 import type { Attachment } from '@looms/agent'
 
 import type { BoardEvent } from './board'
-import type { SwarmDefinition, SwarmMember } from './definitions'
 
 const TEXT_LIMIT = 600
 
@@ -65,23 +64,36 @@ function describeEvent(event: BoardEvent, member: string): string {
   return `- ${event.type} by ${event.by}`
 }
 
+/** Minimal member metadata needed to render an activation prompt. */
+export interface ActivationPromptMember {
+  readonly name: string
+  readonly description?: string
+}
+
+/** Minimal swarm metadata needed to render an activation prompt. */
+export interface ActivationPromptSwarm {
+  readonly name: string
+  readonly instructions?: string | null
+  readonly members: readonly ActivationPromptMember[]
+}
+
 /** The first user message of a member's run: who it is, who else is here, and what happened. */
 export function activationPrompt(
-  definition: SwarmDefinition,
-  member: SwarmMember,
+  swarm: ActivationPromptSwarm,
+  member: ActivationPromptMember,
   events: readonly BoardEvent[],
   retry?: { readonly attempt: number; readonly error: string | null },
 ): string {
-  const others = definition.members
+  const others = swarm.members
     .filter((other) => other.name !== member.name)
     .map((other) => `- @${other.name}${other.description ? `: ${other.description}` : ''}`)
 
   return [
-    `You are "${member.name}", a member of the "${definition.name}" swarm.`,
+    `You are "${member.name}", a member of the "${swarm.name}" swarm.`,
     'The swarm shares one message board, and it is the only way members coordinate. Nothing you write outside the board reaches anyone. You keep no memory between activations, so put anything worth keeping on the board.',
     'Use the board tools to read threads, reply, hand work over by mentioning a member with @name or by creating a task, and claim a task before you work on it. Settle every task you claim.',
     `Messages and tasks can carry files such as screenshots and recordings. The files on the activity below are attached to this message, up to ${ACTIVATION_ATTACHMENT_LIMIT} of them. Call board_view to look at the files on any other message. To share a file, pass its reference in \`attachments\` when you post, reply, or create a task.`,
-    definition.instructions,
+    swarm.instructions ?? undefined,
     others.length > 0 ? `Other members:\n${others.join('\n')}` : undefined,
     retry === undefined
       ? undefined

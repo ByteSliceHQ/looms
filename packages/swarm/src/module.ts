@@ -21,7 +21,7 @@ import {
 import { swarmStatus } from './projections'
 import { swarmModule } from './scope'
 import { SwarmServicesLive, memoryBoards } from './services'
-import { nudge, pause, restart, resume, stop } from './signals'
+import { nudge, pause, reconfigure, restart, resume, stop } from './signals'
 import { createTask, post } from './steps'
 import { createSwarmThread } from './threads'
 
@@ -62,7 +62,7 @@ export function swarm(options: SwarmModuleOptions = {}) {
       cancelTask: cancelTaskEffect,
     },
     projections: { swarmStatus },
-    signals: { nudge, pause, resume, stop, restart },
+    signals: { nudge, pause, resume, stop, restart, reconfigure },
     steps: { post, createTask },
     examples: [
       {
@@ -107,11 +107,13 @@ export function swarm(options: SwarmModuleOptions = {}) {
           swarmStatus: {
             status: 'running',
             generation: 1,
+            revision: null,
             error: null,
             resets: 0,
             board: 'acme',
             cursor: '000000000001',
             eventsRead: 1,
+            roster: [],
             members: {
               triage: {
                 status: 'active',

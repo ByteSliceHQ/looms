@@ -2,6 +2,7 @@ import { Schema } from 'effect'
 
 import { isWithdrawnError, parseEffectId } from '@looms/core'
 
+import { swarmMembersError, swarmPollIntervalError } from './definitions'
 import { swarmModule } from './scope'
 
 const RECENT_LIMIT = 20
@@ -65,10 +66,19 @@ export const SwarmLifecycleSchema = Schema.Union([
 ])
 export type SwarmLifecycle = Schema.Schema.Type<typeof SwarmLifecycleSchema>
 
+export const SwarmRosterEntrySchema = Schema.Struct({
+  name: Schema.String,
+  description: Schema.optional(Schema.String),
+  channels: Schema.Array(Schema.String),
+})
+export type SwarmRosterEntry = Schema.Schema.Type<typeof SwarmRosterEntrySchema>
+
 export const SwarmStatusSchema = Schema.Struct({
   status: SwarmLifecycleSchema,
   /** Counts the swarm's starts in its run, from 1. Each `restart()` adds one. */
   generation: Schema.Finite,
+  /** Latest host revision tag from `reconfigure`, or null if never set. */
+  revision: Schema.NullOr(Schema.String),
   /** Why the swarm halted or failed. */
   error: Schema.NullOr(Schema.String),
   /** Times the board refused the swarm's cursor and the swarm read the log from the start. */
@@ -77,6 +87,8 @@ export const SwarmStatusSchema = Schema.Struct({
   cursor: Schema.NullOr(Schema.String),
   /** Board events the swarm has read. */
   eventsRead: Schema.Finite,
+  /** Active team roster from the latest `reconfigure`, or empty before the first reconfigure. */
+  roster: Schema.Array(SwarmRosterEntrySchema),
   members: Schema.Record(Schema.String, SwarmMemberStatusSchema),
   recent: Schema.Array(SwarmActivationSchema),
 })
@@ -113,11 +125,13 @@ export const swarmStatus = swarmModule.projection({
   initialState: {
     status: 'running',
     generation: 1,
+    revision: null,
     error: null,
     resets: 0,
     board: null,
     cursor: null,
     eventsRead: 0,
+    roster: [],
     members: {},
     recent: [],
   },
@@ -223,6 +237,39 @@ export const swarmStatus = swarmModule.projection({
         return state.status === 'running' || state.status === 'paused'
           ? { ...state, status: anyActive(state.members) ? 'stopping' : 'stopped' }
           : state
+
+      case 'swarm.reconfigured': {
+        if (
+          state.status === 'halted' ||
+          state.status === 'failed' ||
+          state.status === 'cancelled'
+        ) {
+          return state
+        }
+
+        if (
+          swarmMembersError(event.payload.members) !== null ||
+          swarmPollIntervalError(event.payload.pollIntervalMs) !== null
+        ) {
+          return state
+        }
+
+        const roster: SwarmRosterEntry[] = event.payload.members.map((member) =>
+          member.description === undefined
+            ? { name: member.name, channels: [...(member.channels ?? [])] }
+            : {
+                name: member.name,
+                description: member.description,
+                channels: [...(member.channels ?? [])],
+              },
+        )
+
+        return {
+          ...state,
+          revision: event.payload.revision === undefined ? state.revision : event.payload.revision,
+          roster,
+        }
+      }
 
       case 'swarm.restarted': {
         // Members still mid-run from the earlier generation stay listed until they finish.

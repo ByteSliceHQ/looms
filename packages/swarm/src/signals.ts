@@ -1,4 +1,5 @@
-import { SwarmRestartedPayloadSchema } from './events'
+import { toMemberConfig, validatePollIntervalMs, validateSwarmMembers } from './definitions'
+import { SwarmReconfiguredPayloadSchema, SwarmRestartedPayloadSchema } from './events'
 import { swarmModule } from './scope'
 
 /**
@@ -46,4 +47,22 @@ export const restart = swarmModule.signal({
   description: 'Start a new generation: clean member state and a new cursor.',
   input: SwarmRestartedPayloadSchema,
   build: (input) => swarmModule.input('restarted', input),
+})
+
+/**
+ * Replace the swarm's live roster, and optionally update its shared instructions, poll cadence,
+ * or revision tag, without losing the board cursor or interrupting in-flight activations.
+ */
+export const reconfigure = swarmModule.signal({
+  description: 'Replace the swarm roster and optionally update instructions or poll cadence.',
+  input: SwarmReconfiguredPayloadSchema,
+  build: (input) => {
+    validateSwarmMembers(input.members)
+    validatePollIntervalMs(input.pollIntervalMs)
+
+    return swarmModule.input('reconfigured', {
+      ...input,
+      members: input.members.map(toMemberConfig),
+    })
+  },
 })

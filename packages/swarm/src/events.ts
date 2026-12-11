@@ -4,6 +4,7 @@ import { AttachmentSchema } from '@looms/agent'
 import { defineEventCatalog } from '@looms/core'
 
 import { BoardEventSchema, BoardMessageSchema, BoardTaskSchema, TaskClaimSchema } from './board'
+import { SwarmMemberConfigSchema } from './definitions'
 
 /** Which board a member's call went to, and the id that pairs the result with its tool call. */
 const CallFields = {
@@ -58,6 +59,18 @@ export const SwarmHaltedPayloadSchema = Schema.Struct({
   generation: Schema.Finite,
 })
 
+export const SwarmReconfiguredPayloadSchema = Schema.Struct({
+  /** Full replacement roster (declarative diff applied by the swarm reducer). */
+  members: Schema.Array(SwarmMemberConfigSchema),
+  /** Updated shared instructions (omit to keep current, null to clear). */
+  instructions: Schema.optional(Schema.NullOr(Schema.String)),
+  /** Updated poll interval (omit to keep current, null for nudge-only). */
+  pollIntervalMs: Schema.optional(Schema.NullOr(Schema.Finite)),
+  /** Optional host revision tag (e.g. deploymentId@hash) for observability/idempotency. */
+  revision: Schema.optional(Schema.String),
+})
+export type SwarmReconfiguredPayload = Schema.Schema.Type<typeof SwarmReconfiguredPayloadSchema>
+
 export const SwarmEmptyPayloadSchema = Schema.Struct({})
 
 export const swarmCatalog = defineEventCatalog('swarm', {
@@ -69,6 +82,7 @@ export const swarmCatalog = defineEventCatalog('swarm', {
   paused: SwarmEmptyPayloadSchema,
   resumed: SwarmEmptyPayloadSchema,
   restarted: SwarmRestartedPayloadSchema,
+  reconfigured: SwarmReconfiguredPayloadSchema,
   halted: SwarmHaltedPayloadSchema,
 
   // On the run of whoever called the board: a member, or any thread that used a step.
