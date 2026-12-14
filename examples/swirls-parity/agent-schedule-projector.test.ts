@@ -61,6 +61,10 @@ describe('swirls-parity agent, schedule, and projector', () => {
     let compacted = 0
     let turnsStarted = 0
 
+    // The slow turn is held open until the test has seen the steer land, so the
+    // steer never depends on how fast the machine is.
+    const slowTurnGate = Promise.withResolvers<void>()
+
     const responder = defineAgent({
       name: 'parity-responder',
       input: z.object({ text: z.string() }),
@@ -79,7 +83,7 @@ describe('swirls-parity agent, schedule, and projector', () => {
 
         // Slow turn so a concurrent steer/stop can land mid-flight.
         if (input.text === 'slow-for-steer') {
-          await Bun.sleep(250)
+          await slowTurnGate.promise
         }
 
         return {
@@ -136,16 +140,29 @@ describe('swirls-parity agent, schedule, and projector', () => {
       ),
     ])
 
-    await Bun.sleep(20)
+    // A steer only interrupts a turn the inbox already reports as active, so wait
+    // for that instead of sleeping a fixed time.
+    await waitFor(async () => {
+      const state = (await looms.getRun(runId)).threads[threadId]?.state
 
-    await sendInboxMessage(looms, runId, 'steer-1', 'change course', {
+      return Predicate.isObject(state) && Predicate.isObject(state.activeTurn)
+    })
+
+    // Do not await yet: the signal resolves only once the held turn has finished.
+    const steer = sendInboxMessage(looms, runId, 'steer-1', 'change course', {
       delivery: 'steer',
       threadId,
     })
 
-    await waitFor(async () =>
-      (await looms.getEvents(runId)).some((event) => event.type === 'agent.steered'),
-    )
+    try {
+      await waitFor(async () =>
+        (await looms.getEvents(runId)).some((event) => event.type === 'agent.steered'),
+      )
+    } finally {
+      slowTurnGate.resolve()
+    }
+
+    await steer
 
     const childThreadId = (await looms.getEvents(runId))
       .filter((event) => event.type === 'runtime.thread.started')
