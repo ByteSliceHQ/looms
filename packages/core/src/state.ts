@@ -86,6 +86,11 @@ export interface RunStartIdentity {
   attributes: RunAttributes
   /** The caller's W3C trace context. Effects, workers, and launched runs inherit it. */
   trace: TraceContext | null
+  /**
+   * When the run started: the `ts` of its `runtime.run.started` event, in epoch milliseconds. Null
+   * in a snapshot written before it was kept. With `trace`, a host can record the run's own span.
+   */
+  startedAt: number | null
 }
 
 /** The run and last sequence a fork copied its history from. */
@@ -147,6 +152,9 @@ export const RunStateSchema = Schema.Struct({
       ),
       attributes: RunAttributesSchema.pipe(Schema.withDecodingDefaultKey(Effect.succeed({}))),
       trace: Schema.NullOr(TraceContextSchema).pipe(
+        Schema.withDecodingDefaultKey(Effect.succeed(null)),
+      ),
+      startedAt: Schema.NullOr(Schema.Finite).pipe(
         Schema.withDecodingDefaultKey(Effect.succeed(null)),
       ),
     }),
