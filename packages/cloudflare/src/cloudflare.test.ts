@@ -661,6 +661,95 @@ describe('@looms/cloudflare', () => {
     await ctx.backgroundWork()
     expect(projected).toBeGreaterThan(0)
   })
+
+  test('a launched run holds what its start supplied before the append can wake it', async () => {
+    const received: SecretContext[] = []
+
+    const use = defineEffect({
+      type: 'secrets.use',
+      placement: 'local',
+      retry: { maxAttempts: 1, backoffMs: 1 },
+      execute: (_input, ctx) => {
+        received.push(ctx.secrets)
+        return [{ type: 'secrets.used', payload: {}, threadId: ctx.threadId }]
+      },
+    })
+
+    const useOnce = defineThread({
+      kind: 'once',
+      initialState: () => ({ used: false }),
+      step: (state, event) => (event.type === 'secrets.used' ? { used: true } : state),
+      effects: (state) => (state.used ? [complete({ ok: true })] : [invoke(use, {}, 'use')]),
+    })
+
+    const secretsModule = defineRuntimeModule({
+      namespace: 'secrets',
+      protocolVersion: '1.0.0',
+      threads: { once: useOnce },
+      effects: { use },
+      definitions: [{ kind: 'once', name: 'once', version: 'v1' }],
+    })
+
+    // Keeps what the start supplied, as a host that minted it before the run existed does.
+    const provider: SecretProvider = {
+      provision: ({ supplied }) => supplied,
+      forAttempt: ({ held }) => ({ secrets: { macaroon: held.macaroon ?? 'missing' } }),
+    }
+
+    // Sealing awaits, as Web Crypto does, for long enough that an alarm due now fires meanwhile.
+    const sealer = secretSealer({ key: 'a-sealing-key-of-at-least-32-characters' })
+
+    const slowSealer: typeof sealer = {
+      seal: (runId, secrets) =>
+        Effect.sleep('20 millis').pipe(Effect.andThen(sealer.seal(runId, secrets))),
+      open: sealer.open,
+    }
+
+    class SuppliedObject extends LoomsDurableObject {
+      override configure(): LoomsDurableObjectConfig {
+        return {
+          modules: [secretsModule],
+          // A projector makes the start's append arm the alarm to deliver at once.
+          projectors: [{ name: 'replica', version: '1', project: async () => {} }],
+          secretProvider: provider,
+          secretSealer: slowSealer,
+        }
+      }
+    }
+
+    const storage = sqliteStorage()
+    const ctx = objectContext('run_supplied', storage)
+    // SAFETY: the test stands in for a Durable Object state.
+    // @ts-expect-error mock secrets context in unit test
+    const object = new SuppliedObject(ctx, {})
+    const alarms: Promise<void>[] = []
+    const armed = storage.setAlarm.bind(storage)
+
+    // The platform delivers an alarm when it is due, even while a request awaits something.
+    storage.setAlarm = async (at) => {
+      await armed(at)
+      setTimeout(() => alarms.push(object.alarm()), 0)
+    }
+
+    await object.launch({
+      runId: 'run_supplied',
+      kind: 'once',
+      definitionName: 'once',
+      input: null,
+      secrets: { macaroon: 'supplied' },
+    })
+
+    const deadline = Date.now() + 2_000
+
+    while (received.length === 0 && Date.now() < deadline) {
+      await Bun.sleep(5)
+    }
+
+    await Promise.all(alarms)
+    await ctx.backgroundWork()
+
+    expect(received.map((secrets) => secrets.macaroon)).toEqual(['supplied'])
+  })
 })
 
 const decodeCatalog = Schema.decodeUnknownSync(DefinitionCatalogSchema)

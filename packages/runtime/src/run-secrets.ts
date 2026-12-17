@@ -150,6 +150,18 @@ export interface RunSecrets {
     state: RunState,
     supplied: SecretContext | undefined,
   ) => Effect.Effect<void, Error>
+  /**
+   * `provision` in two steps: decides and seals what a new run holds, and returns the write that
+   * stores it. A start runs the first before it appends and the write right after, so nothing that
+   * awaits, sealing included, lies between the two: an alarm the append arms cannot wake the run
+   * before it holds what its start supplied.
+   */
+  readonly prepareProvision: (
+    store: EventStore,
+    runId: string,
+    state: RunState,
+    supplied: SecretContext | undefined,
+  ) => Effect.Effect<Effect.Effect<void, Error>, Error>
   /** What one attempt receives. Fails when the provider or the store does. */
   readonly forAttempt: (
     store: EventStore,
@@ -256,19 +268,22 @@ export function createRunSecrets(options: RunSecretsOptions = {}): RunSecrets {
       ? store.runSecrets.get(runId).pipe(Effect.flatMap((stored) => open(runId, stored)))
       : Effect.succeed({})
 
-  const hold = (
+  /** Seals `next` as the store keeps it, and returns the write that stores it, which never awaits. */
+  const prepareHold = (
     store: EventStore,
     runId: string,
     next: SecretContext,
-  ): Effect.Effect<void, Error> => {
+  ): Effect.Effect<Effect.Effect<void, Error>, Error> => {
     const stored = store.runSecrets
 
     if (!stored) {
-      return hasEntries(next) ? Effect.fail(new RuntimeExecutionError(NO_STORE)) : Effect.void
+      return hasEntries(next)
+        ? Effect.fail(new RuntimeExecutionError(NO_STORE))
+        : Effect.succeed(Effect.void)
     }
 
     if (!hasEntries(next)) {
-      return stored.delete(runId)
+      return Effect.succeed(stored.delete(runId))
     }
 
     if (Object.hasOwn(next, SEALED_SECRETS_KEY)) {
@@ -278,14 +293,20 @@ export function createRunSecrets(options: RunSecretsOptions = {}): RunSecrets {
     }
 
     if (!sealer) {
-      return stored.put(runId, next)
+      return Effect.succeed(stored.put(runId, next))
     }
 
     return sealer.seal(runId, next).pipe(
       Effect.mapError((cause) => new SecretProviderError(runId, 'seal', cause)),
-      Effect.flatMap((sealed) => stored.put(runId, { [SEALED_SECRETS_KEY]: sealed })),
+      Effect.map((sealed) => stored.put(runId, { [SEALED_SECRETS_KEY]: sealed })),
     )
   }
+
+  const hold = (
+    store: EventStore,
+    runId: string,
+    next: SecretContext,
+  ): Effect.Effect<void, Error> => Effect.flatten(prepareHold(store, runId, next))
 
   /** Without a provider that provisions, a run holds what its start supplied, written once. */
   const holdSupplied = (
@@ -293,22 +314,22 @@ export function createRunSecrets(options: RunSecretsOptions = {}): RunSecrets {
     runId: string,
     current: SecretContext,
     supplied: SecretContext | undefined,
-  ): Effect.Effect<void, Error> => {
+  ): Effect.Effect<Effect.Effect<void, Error>, Error> => {
     if (supplied === undefined || sameStringRecord(current, supplied)) {
-      return Effect.void
+      return Effect.succeed(Effect.void)
     }
 
     return hasEntries(current)
       ? Effect.fail(new SecretContextConflictError(runId))
-      : hold(store, runId, supplied)
+      : prepareHold(store, runId, supplied)
   }
 
-  const provision: RunSecrets['provision'] = (store, runId, state, supplied) => {
+  const prepareProvision: RunSecrets['prepareProvision'] = (store, runId, state, supplied) => {
     const requested = supplied ?? {}
 
     // A finished run holds nothing, and a retried start must not put anything back.
     if (isRunTerminal(state)) {
-      return Effect.void
+      return Effect.succeed(Effect.void)
     }
 
     if (!store.runSecrets && hasEntries(requested)) {
@@ -324,18 +345,21 @@ export function createRunSecrets(options: RunSecretsOptions = {}): RunSecrets {
         }
 
         if (hasEntries(current)) {
-          return Effect.void
+          return Effect.succeed(Effect.void)
         }
 
         return call(runId, 'provision', () =>
           decide({ run: secretRun(runId, state), supplied: requested }),
         ).pipe(
           Effect.tapError((error) => reportFailure(runId, 'provision', error)),
-          Effect.flatMap((next) => hold(store, runId, next)),
+          Effect.flatMap((next) => prepareHold(store, runId, next)),
         )
       }),
     )
   }
+
+  const provision: RunSecrets['provision'] = (store, runId, state, supplied) =>
+    Effect.flatten(prepareProvision(store, runId, state, supplied))
 
   const issued = (runId: string, attempt: SecretAttempt, secrets: SecretContext) =>
     hasEntries(secrets)
@@ -431,5 +455,5 @@ export function createRunSecrets(options: RunSecretsOptions = {}): RunSecrets {
     )
   }
 
-  return { provision, forAttempt, forChild, release }
+  return { provision, prepareProvision, forAttempt, forChild, release }
 }
