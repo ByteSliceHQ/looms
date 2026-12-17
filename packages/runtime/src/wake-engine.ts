@@ -95,6 +95,15 @@ export interface WakeEngineOptions {
   readonly runSecrets: RunSecrets
 }
 
+/** The `runtime.wait` effects at the head of each (thread, causing event) group, in order. */
+function leadingWaitsOf(items: ReadonlyArray<OutstandingEffect>): OutstandingEffect[] {
+  return groupOutstanding(items).flatMap((groupKey) => {
+    const group = items.filter((item) => `${item.threadId}:${item.causingSeq}` === groupKey)
+    const firstOther = group.findIndex((item) => item.effect.type !== 'runtime.wait')
+    return firstOther === -1 ? group : group.slice(0, firstOther)
+  })
+}
+
 export function createWakeEngine(options: WakeEngineOptions): LoomsRuntime['wake'] {
   const {
     registry,
@@ -380,6 +389,109 @@ export function createWakeEngine(options: WakeEngineOptions): LoomsRuntime['wake
           const dispatchKeyFor = (item: OutstandingEffect): string =>
             `${item.effectId}:${attemptFor(item)}`
 
+          // What this wake runs in process now: not deferred, not a worker's, not held back by a
+          // pending cancellation of its thread, and not waiting out a retry backoff.
+          const localOutstanding = (state: RunState, now: number) => {
+            const cancellationTargets = new Set(
+              state.outstandingEffects.flatMap((item) =>
+                item.effect.type === 'runtime.cancel' && 'threadId' in item.effect
+                  ? [item.effect.threadId]
+                  : [],
+              ),
+            )
+
+            return state.outstandingEffects.filter((item) => {
+              const execution = state.effectExecutions[item.effectId]
+              const dueAt = deferredUntil(item.effect)
+
+              return !(
+                (dueAt !== undefined && dueAt > now + 5) ||
+                (cancellationTargets.has(item.threadId) && item.effect.type !== 'runtime.cancel') ||
+                isWorkerEffect({ runId, item, execution, registry, worker: options.worker }) ||
+                (execution?.status === 'retry_wait' &&
+                  execution.nextAttemptAt !== null &&
+                  execution.nextAttemptAt > now)
+              )
+            })
+          }
+
+          const executorOptions = {
+            registry,
+            services,
+            definitionResolver,
+            executionContext,
+            liveAppends,
+            runInContext,
+            observe,
+            launcher: options.launcher(),
+          }
+
+          // Claims and records an attempt of each item, and gives what running them needs.
+          const beginLocalAttempts = (due: ReadonlyArray<OutstandingEffect>, now: number) =>
+            Effect.gen(function* () {
+              const attempts = new Map(due.map((item) => [item.effectId, attemptFor(item)]))
+
+              for (const item of due) {
+                const key = `${item.effectId}:${attempts.get(item.effectId) ?? 1}`
+                dispatchedEffectIds.add(key)
+                startedByThisWake.add(key)
+              }
+
+              const attemptEvents = due.map((item) =>
+                createEvent(
+                  runId,
+                  {
+                    type: 'runtime.effect.attempt.started',
+                    payload: {
+                      effectId: item.effectId,
+                      attempt: attempts.get(item.effectId) ?? 1,
+                    },
+                    threadId: item.threadId,
+                    origin: { type: 'system' },
+                  },
+                  { ids: registry.ids },
+                ),
+              )
+
+              for (const item of due) {
+                observe({
+                  type: 'effect.attempt',
+                  runId,
+                  at: now,
+                  effectId: item.effectId,
+                  attempt: attempts.get(item.effectId) ?? 1,
+                })
+              }
+
+              const attemptAppend = yield* appendObserved(store, runId, stripSeq(attemptEvents))
+
+              for (const item of due) {
+                startedEffectIds.add(item.effectId)
+              }
+
+              cursor = yield* applyAppend(
+                store,
+                runId,
+                cursor,
+                stripSeq(attemptEvents),
+                attemptAppend,
+              )
+
+              const dispatchState = cursor.state
+
+              const runContext: RunContext = {
+                correlationId: dispatchState.startIdentity?.correlationId ?? runId,
+                attributes: dispatchState.attributes ?? {},
+                secretsFor: (attempt) =>
+                  options.runSecrets.forAttempt(store, runId, dispatchState, attempt),
+                secretsForChild: (child) =>
+                  options.runSecrets.forChild(store, runId, dispatchState, child),
+                trace: dispatchState.startIdentity?.trace ?? null,
+              }
+
+              return { attempts, runContext }
+            })
+
           while (!isRunTerminal(cursor.state)) {
             // A pass that has used its iterations starts nothing new. It waits for the effects
             // it already started, then parks and hands the rest to a new wake (see below). A
@@ -466,6 +578,35 @@ export function createWakeEngine(options: WakeEngineOptions): LoomsRuntime['wake
               now,
               maxInFlightWorkerEffects: options.maxInFlightWorkerEffects,
             })
+
+            // A step's waits are registered before its worker attempts go out. A worker answers
+            // through callbacks that do not wait for this wake, so a fast one could otherwise
+            // signal before the step waits for it, and nothing would ever satisfy the wait. Only
+            // the waits that lead their group are taken ahead, so no group runs out of order;
+            // the rest of the group, such as a slow local effect, runs after the dispatch.
+            const leadingWaits =
+              draining || workerPlans.length === 0
+                ? []
+                : leadingWaitsOf(
+                    localOutstanding(state, now).filter(
+                      (item) => !dispatchedEffectIds.has(dispatchKeyFor(item)),
+                    ),
+                  )
+
+            if (leadingWaits.length > 0) {
+              const { attempts, runContext } = yield* beginLocalAttempts(leadingWaits, now)
+
+              const produced = yield* executeLocalEffects(executorOptions, {
+                runId,
+                context: runContext,
+                outstanding: leadingWaits,
+                attempts,
+                now,
+              })
+
+              yield* foldProduced(produced)
+              continue
+            }
 
             if (!draining && workerPlans.length > 0) {
               for (const workerPlan of workerPlans) {
@@ -554,27 +695,7 @@ export function createWakeEngine(options: WakeEngineOptions): LoomsRuntime['wake
               continue
             }
 
-            const cancellationTargets = new Set(
-              state.outstandingEffects.flatMap((item) =>
-                item.effect.type === 'runtime.cancel' && 'threadId' in item.effect
-                  ? [item.effect.threadId]
-                  : [],
-              ),
-            )
-
-            const outstanding = state.outstandingEffects.filter((item) => {
-              const execution = state.effectExecutions[item.effectId]
-              const dueAt = deferredUntil(item.effect)
-
-              return !(
-                (dueAt !== undefined && dueAt > now + 5) ||
-                (cancellationTargets.has(item.threadId) && item.effect.type !== 'runtime.cancel') ||
-                isWorkerEffect({ runId, item, execution, registry, worker: options.worker }) ||
-                (execution?.status === 'retry_wait' &&
-                  execution.nextAttemptAt !== null &&
-                  execution.nextAttemptAt > now)
-              )
-            })
+            const outstanding = localOutstanding(state, now)
 
             // Effects still running in a forked fiber are skipped so a mid-flight signal can
             // plan other threads. Effects that were dispatched, settled with events, and remain
@@ -636,76 +757,7 @@ export function createWakeEngine(options: WakeEngineOptions): LoomsRuntime['wake
             const due = outstanding.filter((item) => !dispatchedEffectIds.has(dispatchKeyFor(item)))
 
             if (!draining && due.length > 0) {
-              const attempts = new Map(due.map((item) => [item.effectId, attemptFor(item)]))
-
-              for (const item of due) {
-                const key = `${item.effectId}:${attempts.get(item.effectId) ?? 1}`
-                dispatchedEffectIds.add(key)
-                startedByThisWake.add(key)
-              }
-
-              const attemptEvents = due.map((item) =>
-                createEvent(
-                  runId,
-                  {
-                    type: 'runtime.effect.attempt.started',
-                    payload: {
-                      effectId: item.effectId,
-                      attempt: attempts.get(item.effectId) ?? 1,
-                    },
-                    threadId: item.threadId,
-                    origin: { type: 'system' },
-                  },
-                  { ids: registry.ids },
-                ),
-              )
-
-              for (const item of due) {
-                observe({
-                  type: 'effect.attempt',
-                  runId,
-                  at: now,
-                  effectId: item.effectId,
-                  attempt: attempts.get(item.effectId) ?? 1,
-                })
-              }
-
-              const attemptAppend = yield* appendObserved(store, runId, stripSeq(attemptEvents))
-
-              for (const item of due) {
-                startedEffectIds.add(item.effectId)
-              }
-
-              cursor = yield* applyAppend(
-                store,
-                runId,
-                cursor,
-                stripSeq(attemptEvents),
-                attemptAppend,
-              )
-
-              const executorOptions = {
-                registry,
-                services,
-                definitionResolver,
-                executionContext,
-                liveAppends,
-                runInContext,
-                observe,
-                launcher: options.launcher(),
-              }
-
-              const dispatchState = cursor.state
-
-              const runContext: RunContext = {
-                correlationId: dispatchState.startIdentity?.correlationId ?? runId,
-                attributes: dispatchState.attributes ?? {},
-                secretsFor: (attempt) =>
-                  options.runSecrets.forAttempt(store, runId, dispatchState, attempt),
-                secretsForChild: (child) =>
-                  options.runSecrets.forChild(store, runId, dispatchState, child),
-                trace: dispatchState.startIdentity?.trace ?? null,
-              }
+              const { attempts, runContext } = yield* beginLocalAttempts(due, now)
 
               // One fiber per (thread, causingSeq) group keeps in-group order and frees the
               // wake loop to plan other threads while a group is still running.

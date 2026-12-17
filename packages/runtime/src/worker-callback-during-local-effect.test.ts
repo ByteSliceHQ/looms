@@ -8,6 +8,7 @@ import {
   defineRuntimeModule,
   defineThread,
   invoke,
+  wait,
   type EventInput,
 } from '@looms/core'
 
@@ -138,6 +139,71 @@ describe('worker callbacks while a local effect runs', () => {
 
     const final = await looms.getRun(task.runId)
     expect(final.status).toBe('completed')
+    await looms.stop()
+  })
+
+  test('a step waits before its worker attempt can answer, however fast the worker is', async () => {
+    // A step that invokes a worker effect and waits for the event its worker signals: the wait
+    // must be registered before the worker can start, or a fast worker's event lands first and
+    // the run waits for it forever.
+    const remote = defineEffect({
+      type: 'quick.remote',
+      placement: 'worker',
+      retry: { maxAttempts: 1 },
+    })
+
+    const module = defineRuntimeModule({
+      namespace: 'quick',
+      protocolVersion: '1.0.0',
+      effects: { remote },
+      threads: {
+        quick: defineThread({
+          kind: 'quick',
+          initialState: () => ({ done: false }),
+          step: (state, event) =>
+            event.type === 'runtime.wait.satisfied' ? { done: true } : state,
+          effects: (state, ctx) =>
+            state.done
+              ? [complete({ ok: true })]
+              : [
+                  invoke(remote, {}, 'remote'),
+                  wait({ waitId: `${ctx.threadId}:answer`, on: { type: 'quick.answered' } }),
+                ],
+        }),
+      },
+      definitions: [{ kind: 'quick', name: 'quick', value: { kind: 'quick', name: 'quick' } }],
+    })
+
+    let settled: Promise<unknown> | undefined
+
+    const looms = createLooms({
+      modules: [module],
+      worker: {
+        dispatch: (task) => {
+          settled = (async () => {
+            await Promise.resolve()
+            const identity = { effectId: task.effectId, attempt: task.attempt }
+            await looms.workerCallback(task.runId, { ...identity, kind: 'started' })
+            await looms.signal(task.runId, [{ type: 'quick.answered', payload: {} }])
+            await looms.workerCallback(task.runId, { ...identity, kind: 'complete', events: [] })
+          })()
+        },
+      },
+    })
+
+    const started = await looms.start({ kind: 'quick', name: 'quick', value: {} }, {})
+    await waitFor(() => settled !== undefined)
+    await settled
+
+    let status = (await looms.getRun(started.runId)).status
+    const deadline = Date.now() + 1_000
+
+    while (status !== 'completed' && Date.now() < deadline) {
+      await Bun.sleep(5)
+      status = (await looms.getRun(started.runId)).status
+    }
+
+    expect(status).toBe('completed')
     await looms.stop()
   })
 })
