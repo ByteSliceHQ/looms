@@ -1,5 +1,36 @@
 # @swirls/looms
 
+## 0.40.0
+
+### Minor Changes
+
+- 5765ead: Every effect attempt has a span of its own in its run's trace, and every transport carries it to the code that runs the attempt.
+
+  - The attempt's span is a child of the run's span (the parent the run's `traceparent` names). Its id is derived from the trace, run, effect and attempt, so a redelivered attempt keeps it and a retry gets a new one.
+  - `EffectWorkerTask` and the Cloudflare Queue message (and so any transport that sends it, such as a JetStream stream) carry the run's `trace`, the attempt's `spanId` and the effect's invoke `tag`.
+  - Effect handlers, local and on the queue consumer, get `ctx.attempt`: `runId`, `effectId`, `attempt`, `type`, `tag`, and `span` with `traceId`, `spanId`, `parentSpanId`, `sampled`, the handler `context` and the `run` context. `span` is null when the run has no trace context.
+  - New in `@swirls/looms` core: `effectAttempt`, `effectAttemptSpan`, `attemptSpanId`, `childTraceContext`, `traceIdOf`, `parentSpanIdOf`, `isSpanId`, `effectAttemptAttributes` (span attributes `looms.run_id`, `looms.effect_id`, `looms.attempt`, `looms.effect_type`, `looms.effect_tag`) and `effectTag`. W3C strings only; Looms still exports no spans.
+
+  Breaking: `ctx.trace` in an effect handler is now the attempt's context, whose parent is the attempt's span, not the run's context; the run's is `ctx.attempt.span.run`. A run an effect launches inherits the launching attempt's context, so it nests under that attempt instead of beside it. A host that wants the attempt span in its trace records it with `ctx.attempt.span.spanId`; otherwise the handler's spans name a parent that is never exported. Code that builds an `EffectContext` by hand must add `attempt`.
+
+- e3c94bb: An agent whose model reply is cut off at the output limit goes on instead of ending its work.
+
+  - Before, a reply that reached the model's output limit with no complete tool call was taken for the agent's final answer: the run completed, or the conversation got an `answered` reply, with half a text or none. Now the agent keeps the text and takes another turn. That call ends with a note that tells the model its reply was cut off, that an unfinished tool call was not run and would be cut off again, and to do less in one reply. The note is not added to the conversation.
+  - The reply and the thread's output hold the whole text, from the first cut-off reply to the one that finished it.
+  - Three cut-off replies in a row end the exchange with a `failed` reply that says the model reached its output limit. A one-task agent's thread fails. These turns count toward `maxTurns`, and `stopWhen` still ends the exchange where it says to.
+  - `AgentTurnResult` has an optional `finishReason`, which `vercelLlm` fills in for streamed and non-streamed calls. `vercelLlm` also leaves out a tool call the limit cut off partway, which used to be requested with its unfinished input. A custom `LlmAdapter` or `runTurn` gets the new behavior by returning `finishReason: 'length'`.
+  - Each cut-off reply is recorded as the new durable event `agent.turn.cut_off`, with `turn`, `count` and `continues`.
+
+  An agent that relied on a low output limit to shorten its answers now gets up to two more turns, and fails if none of them finishes. Ask for a short answer in its instructions, or end the exchange with `stopWhen`.
+
+- 9b4778b: A queued effect attempt says when it was sent, so a consumer can measure how long it waited.
+
+  - `QueueEffectMessage` has an optional `sentAt`, in epoch milliseconds, which `cloudflareQueueWorker` sets from the Effect clock when it builds the message. Any transport that sends this message, such as a JetStream stream, carries it.
+  - A queue consumer's `QueueTask` has the same `sentAt`. Its gap to the handler's start is the attempt's time in the queue.
+  - Messages from an older host have no `sentAt`, and the consumer reads them as before.
+
+  A run's record says when it started: `RunState.startIdentity.startedAt` is the `ts` of its `runtime.run.started` event, in epoch milliseconds. With `startIdentity.trace`, a host can record the run's own span when it ends. A snapshot written before this reads it as null. Code that builds a `RunStartIdentity` by hand must add `startedAt`.
+
 ## 0.39.0
 
 ### Minor Changes
