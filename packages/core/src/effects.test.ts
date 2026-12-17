@@ -15,6 +15,7 @@ const ctx: EffectContext = {
   secrets: {},
   signal: new AbortController().signal,
   trace: null,
+  attempt: { runId: 'run_1', effectId: 'eff_1', attempt: 1, type: 'demo.ping', span: null },
   heartbeat: async () => undefined,
   emit: async () => undefined,
 }

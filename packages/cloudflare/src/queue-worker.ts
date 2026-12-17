@@ -96,8 +96,16 @@ function queueMessage(
     message.details = task.details
   }
 
+  if (task.tag !== undefined) {
+    message.tag = task.tag
+  }
+
   if (task.trace) {
     message.trace = task.trace
+
+    if (task.spanId !== undefined) {
+      message.spanId = task.spanId
+    }
   }
 
   if (task.deadlines) {
