@@ -42,6 +42,17 @@ export const AgentMessageEventPayloadSchema = Schema.Struct({
   usage: Schema.optional(TokenUsageSchema),
 })
 
+/**
+ * The turn's reply, the `agent.message` before this event, reached the model's output limit with
+ * no tool call. `count` is how many replies in a row have. When the agent `continues`, its next
+ * turn tells the model it was cut off; otherwise the exchange ends with a `failed` reply.
+ */
+export const AgentTurnCutOffPayloadSchema = Schema.Struct({
+  turn: Schema.Finite,
+  count: Schema.Finite,
+  continues: Schema.Boolean,
+})
+
 export const AgentToolCallRequestedPayloadSchema = Schema.Struct({
   turn: Schema.Finite,
   toolCall: ToolCallSchema,
@@ -192,6 +203,7 @@ export const agentCatalog = defineEventCatalog('agent', {
   'turn.settled': AgentTurnSettledPayloadSchema,
   'turn.text_delta': AgentTurnTextDeltaPayloadSchema,
   'turn.retrying': AgentTurnRetryingPayloadSchema,
+  'turn.cut_off': AgentTurnCutOffPayloadSchema,
   message: AgentMessageEventPayloadSchema,
   'tool_call.requested': AgentToolCallRequestedPayloadSchema,
   'tool.result': AgentToolResultPayloadSchema,

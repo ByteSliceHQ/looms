@@ -30,7 +30,14 @@ import { AgentDefinitionsTag } from './definitions-store'
 import { type LlmError, llmRetryDelay, LlmRetryTag, LlmTag, type LlmRetryPolicy } from './llm'
 import { agentModule, type AgentEvent } from './scope'
 import { toolSpecs } from './tool-schema'
-import { MessageSchema, ToolCallSchema, type Message, type ToolCall } from './types'
+import {
+  CutOffRepliesSchema,
+  MessageSchema,
+  ToolCallSchema,
+  type CutOffReplies,
+  type Message,
+  type ToolCall,
+} from './types'
 
 const CallLlmInput = Schema.Struct({
   turn: Schema.Finite,
@@ -49,6 +56,8 @@ const CallLlmInput = Schema.Struct({
   consumedSteerMessageIds: Schema.optional(Schema.Array(Schema.String)),
   /** Ids of the messages that arrived since the last reply, oldest first. */
   awaitingReply: Schema.optional(Schema.Array(Schema.String)),
+  /** The cut-off replies this turn goes on from. */
+  cutOff: Schema.optional(CutOffRepliesSchema),
 })
 
 const ExecuteToolInput = Schema.Struct({
@@ -88,6 +97,33 @@ export function turnLimitReached(maxTurns: number, conversational: boolean): str
   return conversational
     ? `The agent stopped after ${turns} without answering this message: its limit is maxTurns: ${maxTurns} per message`
     : `The agent stopped after ${turns} without finishing: its limit is maxTurns: ${maxTurns}`
+}
+
+/** How many replies in a row may be cut off at the output limit before the exchange fails. */
+const MAX_CUT_OFF_REPLIES = 3
+
+/** What an agent says when every reply in a row it is allowed was cut off at the output limit. */
+export function outputLimitReached(replies: number): string {
+  return `The model reached its output limit ${replies} times in a row without finishing a reply or a tool call`
+}
+
+/**
+ * What the model is told on the turn after a reply was cut off. What it was thinking is gone, and
+ * so is a tool call it had not finished. Told only to go on, it makes the same large call again,
+ * so it is told to take smaller steps.
+ */
+function cutOffNote(cutOff: CutOffReplies): Message {
+  const content = [
+    '[Your reply reached the output limit and was cut off.',
+    cutOff.text === ''
+      ? 'Nothing of it was kept.'
+      : 'The text above was kept: go on from exactly where it stops, without repeating it.',
+    'A tool call you had not finished was not run, and the same call would be cut off again.',
+    'Think briefly and do less in this reply. To write a large file, write only its first part now',
+    'and add the rest in later calls, a part at a time.]',
+  ].join(' ')
+
+  return { role: 'user', content }
 }
 
 function findTool(tools: ToolLike[], name: string): ToolLike | undefined {
@@ -234,6 +270,7 @@ export const callLlmEffect = agentModule.effect({
       lastInputTokens: input.lastInputTokens,
       consumedSteerMessageIds: [...(input.consumedSteerMessageIds ?? [])],
       awaitingReply: [...(input.awaitingReply ?? [])],
+      cutOff: input.cutOff,
       run: {
         runId: ctx.runId,
         threadId: ctx.threadId,
@@ -259,6 +296,7 @@ function runCallLlm(args: {
   lastInputTokens: number | undefined
   consumedSteerMessageIds: string[]
   awaitingReply: string[]
+  cutOff: CutOffReplies | undefined
   run: AgentRunContext
   threadId: string
   ids: LoomsIds
@@ -318,7 +356,7 @@ function runCallLlm(args: {
     const startedAt = yield* Clock.currentTimeMillis
 
     /** The reply that ends this exchange without an answer. */
-    const unanswered = (error: string): EventInputOf<AgentEvent> => ({
+    const unanswered = (error: string, at: number): EventInputOf<AgentEvent> => ({
       type: 'agent.reply',
       payload: {
         turn,
@@ -327,7 +365,7 @@ function runCallLlm(args: {
         answered: args.awaitingReply,
         replyTo,
         error,
-        closesAt: closingAfter(startedAt),
+        closesAt: closingAfter(at),
       },
       threadId,
     })
@@ -336,11 +374,11 @@ function runCallLlm(args: {
      * A conversation outlives a reply it could not give: it says so and waits for the next
      * message. Any other agent fails, since its one task cannot be done.
      */
-    const cannotAnswer = (error: string): EventInputOf<AgentEvent>[] =>
+    const cannotAnswer = (error: string, at = startedAt): EventInputOf<AgentEvent>[] =>
       definition.conversational
-        ? [unanswered(error), { type: 'agent.turn.settled', payload: { turn }, threadId }]
+        ? [unanswered(error, at), { type: 'agent.turn.settled', payload: { turn }, threadId }]
         : [
-            unanswered(error),
+            unanswered(error, at),
             { type: 'runtime.thread.failed', payload: { threadId, error }, threadId },
           ]
 
@@ -380,8 +418,12 @@ function runCallLlm(args: {
     ]
 
     const executeTurn = (
-      turnMessages: readonly Message[],
+      kept: readonly Message[],
     ): Effect.Effect<AgentTurnResult, AgentExecutionError | LlmError> => {
+      // The note is for this call alone. Left in the conversation, it would stand as the latest
+      // user message, which compaction keeps in place of what the person asked.
+      const turnMessages = args.cutOff === undefined ? kept : [...kept, cutOffNote(args.cutOff)]
+
       if (definition.runTurn) {
         return Effect.tryPromise({
           try: () =>
@@ -560,6 +602,22 @@ function runCallLlm(args: {
       })
     }
 
+    // Half a reply is not an answer. `stopWhen` still ends the exchange where it says to.
+    if (result.finishReason === 'length' && toolCalls.length === 0 && shouldStop !== true) {
+      const count = (args.cutOff?.count ?? 0) + 1
+      const continues = count < MAX_CUT_OFF_REPLIES
+
+      events.push({ type: 'agent.turn.cut_off', payload: { turn, count, continues }, threadId })
+
+      if (continues) {
+        return [...events, { type: 'agent.turn.settled', payload: { turn }, threadId }]
+      }
+
+      const failedAt = yield* Clock.currentTimeMillis
+
+      return [...events, ...cannotAnswer(outputLimitReached(count), failedAt)]
+    }
+
     if (!shouldStop) {
       for (const toolCall of toolCalls) {
         events.push({
@@ -573,6 +631,9 @@ function runCallLlm(args: {
     const endsExchange = shouldStop === true || toolCalls.length === 0
     const completeThread = !definition.conversational && endsExchange
 
+    // An answer that went on from cut-off replies starts with the text they gave.
+    const text = `${args.cutOff?.text ?? ''}${result.message.content}`
+
     if (endsExchange) {
       const answer = structuredOutput ?? result.output
       const repliedAt = yield* Clock.currentTimeMillis
@@ -582,7 +643,7 @@ function runCallLlm(args: {
         payload: {
           turn,
           status: 'answered',
-          text: result.message.content,
+          text,
           answered: args.awaitingReply,
           replyTo,
           output: answer,
@@ -593,7 +654,6 @@ function runCallLlm(args: {
     }
 
     if (completeThread) {
-      const text = result.message.content
       // Text output is the reply's text, whatever else the adapter returned beside it.
 
       const output =

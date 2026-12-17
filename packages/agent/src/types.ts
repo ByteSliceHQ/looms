@@ -203,6 +203,13 @@ export interface AgentPendingEmit {
   readonly event: EventInput
 }
 
+/** Replies in a row that were cut off at the output limit: how many, and the text they gave. */
+export const CutOffRepliesSchema = Schema.Struct({
+  count: Schema.Finite,
+  text: Schema.String,
+})
+export type CutOffReplies = Schema.Schema.Type<typeof CutOffRepliesSchema>
+
 export const AgentStateSchema = Schema.Struct({
   definitionName: Schema.optional(Schema.String),
   definitionVersion: Schema.optional(Schema.String),
@@ -232,6 +239,7 @@ export const AgentStateSchema = Schema.Struct({
   deferWake: Schema.optional(Schema.Boolean),
   midCallMessages: Schema.optional(Schema.mutable(Schema.Array(MessageSchema))),
   turnsBeforeMessage: Schema.optional(Schema.Finite),
+  cutOff: Schema.optional(CutOffRepliesSchema),
 })
 
 export interface AgentState {
@@ -288,6 +296,11 @@ export interface AgentState {
    * Optional so snapshots taken before the count was per message still fold.
    */
   turnsBeforeMessage?: number
+  /**
+   * Set while the agent goes on from replies cut off at the output limit, and cleared once a
+   * reply calls a tool or the exchange ends. Optional for older snapshots.
+   */
+  cutOff?: CutOffReplies
 }
 
 export const AgentMessageDeliverySchema = Schema.Literals(['steer', 'followUp', 'nextTurn'])

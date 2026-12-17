@@ -1,7 +1,7 @@
 import { Predicate } from 'effect'
 
 import { agentModule } from './scope'
-import { closeOpenToolCalls, insertToolResult } from './transcript'
+import { closeOpenToolCalls, dropEmptyReply, insertToolResult } from './transcript'
 import {
   attachmentsField,
   ConversationSchema,
@@ -115,6 +115,8 @@ export const conversation = agentModule.projection({
         return { ...state, lines: insertToolResult(state.lines, toolLine) }
       }
 
+      case 'agent.turn.cut_off':
+        return { ...state, lines: dropEmptyReply(state.lines) }
       case 'agent.turn.stopped':
         return { ...state, lines: closeOpenToolCalls(state.lines) }
 
@@ -145,6 +147,8 @@ export const turnActivity = agentModule.projection({
       case 'agent.tool_call.requested':
       case 'agent.inbox.turn.started':
         return { ...state, active: true }
+      case 'agent.turn.cut_off':
+        return { ...state, active: event.payload.continues }
       case 'agent.steered':
         return event.payload.interrupt === true ? { ...state, active: true } : state
       case 'agent.message':

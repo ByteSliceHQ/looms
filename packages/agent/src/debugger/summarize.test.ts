@@ -32,6 +32,12 @@ describe('summarizeAgentEvent', () => {
     ).toEqual({ title: 'agent message', detail: 'done' })
   })
 
+  test('summarizes a reply cut off at the output limit', () => {
+    expect(
+      summarizeAgentEvent(event('agent.turn.cut_off', { turn: 4, count: 2, continues: true })),
+    ).toEqual({ title: 'reply cut off', detail: 'turn 4, 2 in a row' })
+  })
+
   test('ignores events from other modules', () => {
     expect(summarizeAgentEvent(event('workflow.node.started', { nodeId: 'pay' }))).toBeUndefined()
   })

@@ -31,7 +31,7 @@ function modelUsage(input: number, output: number) {
   }
 }
 
-function finishReason(unified: 'stop' | 'tool-calls') {
+function finishReason(unified: 'stop' | 'tool-calls' | 'length') {
   return { unified, raw: undefined }
 }
 
@@ -301,5 +301,140 @@ describe('vercelLlm', () => {
 
     const { text } = await generateText({ model, prompt: 'hi' })
     expect(text).toBe('ok')
+  })
+})
+
+interface ScriptedCall {
+  readonly id: string
+  /** Default `write`, the one tool the model is given. */
+  readonly tool?: string
+  /** The call's input as the provider sent it, which is not whole JSON when it was cut off. */
+  readonly input: string
+}
+
+/** A model that gives one reply, streamed or not, and ends it for `end`. */
+function ending(reply: {
+  readonly text?: string
+  readonly calls?: readonly ScriptedCall[]
+  readonly end: 'stop' | 'tool-calls' | 'length'
+}) {
+  const toolCalls = (reply.calls ?? []).map((call) => ({
+    type: 'tool-call' as const,
+    toolCallId: call.id,
+    toolName: call.tool ?? 'write',
+    input: call.input,
+  }))
+
+  return new MockLanguageModelV3({
+    doGenerate: async () => ({
+      finishReason: finishReason(reply.end),
+      usage: modelUsage(1, 1),
+      content: [
+        ...(reply.text === undefined ? [] : [{ type: 'text' as const, text: reply.text }]),
+        ...toolCalls,
+      ],
+      warnings: [],
+    }),
+    doStream: async () => ({
+      stream: simulateReadableStream({
+        chunks: [
+          { type: 'stream-start' as const, warnings: [] },
+          ...(reply.text === undefined
+            ? []
+            : [
+                { type: 'text-start' as const, id: 't' },
+                { type: 'text-delta' as const, id: 't', delta: reply.text },
+                { type: 'text-end' as const, id: 't' },
+              ]),
+          ...toolCalls,
+          {
+            type: 'finish' as const,
+            finishReason: finishReason(reply.end),
+            usage: modelUsage(1, 1),
+          },
+        ],
+      }),
+    }),
+  })
+}
+
+describe.each([
+  ['streamed', true],
+  ['not streamed', false],
+] as const)('why a reply ended, %s', (_name, stream) => {
+  const complete = (model: MockLanguageModelV3) =>
+    vercelLlm({ model, stream }).complete({
+      run,
+      agent: { name: 'helper', version: '1' },
+      turn: 1,
+      input: null,
+      instructions: 'help',
+      messages: [{ role: 'user', content: 'write it' }],
+      tools: [],
+      toolSpecs: [
+        { name: 'write', description: 'Write a file', inputJsonSchema: { type: 'object' } },
+      ],
+      onTextDelta: () => undefined,
+    })
+
+  test('is reported for a finished reply', async () => {
+    expect(await complete(ending({ text: 'done', end: 'stop' }))).toMatchObject({
+      message: { content: 'done' },
+      finishReason: 'stop',
+    })
+  })
+
+  test('is the output limit for a reply cut off before any text', async () => {
+    const model = ending({ end: 'length' })
+
+    expect(await complete(model)).toMatchObject({
+      message: { content: '' },
+      toolCalls: [],
+      finishReason: 'length',
+    })
+
+    expect(model.doStreamCalls.length + model.doGenerateCalls.length).toBe(1)
+  })
+
+  test('is the output limit for a reply cut off in its text', async () => {
+    expect(await complete(ending({ text: 'hal', end: 'length' }))).toMatchObject({
+      message: { content: 'hal' },
+      toolCalls: [],
+      finishReason: 'length',
+    })
+  })
+
+  test('keeps the tool calls finished before the cut and drops the one it cut', async () => {
+    const result = await complete(
+      ending({
+        calls: [
+          { id: 'whole', input: '{"path":"a.ts"}' },
+          { id: 'half', input: '{"path":"b.ts","content":"expo' },
+        ],
+        end: 'length',
+      }),
+    )
+
+    const kept = [{ id: 'whole', name: 'write', arguments: { path: 'a.ts' } }]
+
+    expect(result.finishReason).toBe('length')
+    expect(result.toolCalls).toEqual(kept)
+    expect(result.message.toolCalls).toEqual(kept)
+  })
+
+  test('keeps a whole call to an unknown tool, which the agent answers with an error', async () => {
+    const result = await complete(
+      ending({ calls: [{ id: 'odd', tool: 'nope', input: '{"a":1}' }], end: 'length' }),
+    )
+
+    expect(result.toolCalls).toEqual([{ id: 'odd', name: 'nope', arguments: { a: 1 } }])
+  })
+
+  test('leaves a malformed call of a reply that was not cut off to fail as a tool call', async () => {
+    const result = await complete(
+      ending({ calls: [{ id: 'bad', input: '{"path":' }], end: 'tool-calls' }),
+    )
+
+    expect(result.toolCalls?.map((call) => call.id)).toEqual(['bad'])
   })
 })

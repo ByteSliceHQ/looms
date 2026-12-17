@@ -30,6 +30,20 @@ export function closeOpenToolCalls(lines: readonly Message[]): Message[] {
 }
 
 /**
+ * Take out the last line when it is an assistant reply with nothing in it, which is what a model
+ * cut off while it was still thinking leaves. Model APIs refuse a message with no content.
+ */
+export function dropEmptyReply(lines: readonly Message[]): Message[] {
+  const last = lines.at(-1)
+
+  return last?.role === 'assistant' &&
+    last.content.trim() === '' &&
+    (last.toolCalls ?? []).length === 0
+    ? lines.slice(0, -1)
+    : [...lines]
+}
+
+/**
  * Add a tool result directly after the assistant line that made the call, behind any results
  * already there. A user message can arrive while the call is open (a non-interrupt steer); model
  * APIs reject a transcript where that message sits between a tool call and its result, so the
