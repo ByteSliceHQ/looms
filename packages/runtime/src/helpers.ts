@@ -2,6 +2,9 @@ import { Data, Effect, Layer, Predicate, type Context, type Types } from 'effect
 
 import {
   asJson,
+  attemptSpanId,
+  effectTag,
+  traceIdOf,
   createEvent,
   definitionKey,
   descendantThreadIds,
@@ -79,8 +82,20 @@ export function workerTask(
     task.secrets = extras.secrets
   }
 
+  const tag = effectTag(item.effect)
+
+  if (tag !== undefined) {
+    task.tag = tag
+  }
+
   if (extras.trace) {
     task.trace = extras.trace
+
+    task.spanId = attemptSpanId(traceIdOf(extras.trace), {
+      runId,
+      effectId: item.effectId,
+      attempt,
+    })
   }
 
   const deadlines = workerDeadlines(extras)

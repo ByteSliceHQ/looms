@@ -29,7 +29,6 @@ import {
   type RunState,
   type SignalInterruptRule,
   type TraceContext,
-  type InvalidEventError,
 } from '@looms/core'
 
 import { createCancellation } from './cancellation'
@@ -389,14 +388,24 @@ export function createRuntime<const TModules extends readonly AnyRuntimeModule[]
         return yield* new RuntimeExecutionError(`A secret cannot be named "${SEALED_SECRETS_KEY}"`)
       }
 
+      /*
+        What a new run holds is decided and sealed while its start is planned, and written right
+        after the append, with nothing that awaits between them. A host whose append arms a wake
+        at once (a Durable Object with projectors) would otherwise wake the run while sealing
+        awaited, and its first attempt would find nothing held.
+      */
       const committed = yield* commit(
         store,
         runId,
         (
           existing,
         ): Effect.Effect<
-          CommitPlan<{ readonly threadId: string; readonly state: RunState }>,
-          RuntimeExecutionError | StartRunConflictError | InvalidEventError
+          CommitPlan<{
+            readonly threadId: string
+            readonly state: RunState
+            readonly hold?: Effect.Effect<void, Error>
+          }>,
+          Error
         > =>
           existing.seq > 0
             ? assertSameDurableStart(runId, existing.state, requestedIdentity).pipe(
@@ -419,20 +428,27 @@ export function createRuntime<const TModules extends readonly AnyRuntimeModule[]
                 ].map((event) => ({ ...event, correlationId: args.correlationId })),
                 { origin },
               ).pipe(
-                Effect.map((batch) => ({
-                  events: batch,
-                  value: {
-                    threadId,
-                    state: foldRun(batch, registry, { runId, initial: existing.state }),
-                  },
-                  idempotencyKey: args.idempotencyKey ? `start:${args.idempotencyKey}` : undefined,
-                })),
+                Effect.flatMap((batch) => {
+                  const state = foldRun(batch, registry, { runId, initial: existing.state })
+
+                  return runSecrets.prepareProvision(store, runId, state, args.secrets).pipe(
+                    Effect.map((hold) => ({
+                      events: batch,
+                      value: { threadId, state, hold },
+                      idempotencyKey: args.idempotencyKey
+                        ? `start:${args.idempotencyKey}`
+                        : undefined,
+                    })),
+                  )
+                }),
               ),
       )
 
       if (!committed.append?.deduplicated) {
-        yield* runSecrets.provision(store, runId, committed.value.state, args.secrets)
-        return committed.value
+        const { threadId: startedThreadId, state, hold } = committed.value
+
+        yield* hold ?? runSecrets.provision(store, runId, state, args.secrets)
+        return { threadId: startedThreadId, state }
       }
 
       const durable = yield* loadCursor(store, runId)
@@ -466,6 +482,7 @@ export function createRuntime<const TModules extends readonly AnyRuntimeModule[]
     registry,
     repository,
     withRunIngress,
+    executionContexts,
     observer: options.observer,
     wake: wakeEngine,
     runSecrets,

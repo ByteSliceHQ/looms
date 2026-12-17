@@ -9,7 +9,12 @@ import {
   defineEventCatalog,
   defineRuntimeModule,
   defineThread,
+  attemptSpanId,
+  childTraceContext,
   invoke,
+  parentSpanIdOf,
+  traceIdOf,
+  type EffectAttempt,
   type TraceContext,
 } from '@looms/core'
 import { defineWorkflow, workflow } from '@looms/workflow'
@@ -34,12 +39,15 @@ const catalog = defineEventCatalog('traced', {
 })
 
 const seen = new Map<string, TraceContext | null>()
+const attempts = new Map<string, EffectAttempt>()
+const launchedUnder = new Map<string, TraceContext | null>()
 
 const observe = defineEffect({
   type: 'traced.observe',
   placement: 'local',
   execute: (_input, ctx) => {
     seen.set(ctx.runId, ctx.trace)
+    attempts.set(ctx.runId, ctx.attempt)
     return [{ type: 'traced.observed', payload: {}, threadId: ctx.threadId }]
   },
 })
@@ -53,6 +61,7 @@ const launch = defineEffect({
   execute: (input, ctx) =>
     Effect.gen(function* () {
       const launcher = yield* RunLauncherTag
+      launchedUnder.set(ctx.runId, ctx.trace)
 
       yield* launcher.launch({
         runId: `${ctx.runId}-child`,
@@ -141,9 +150,55 @@ describe('trace propagation', () => {
     )
 
     expect(started?.payload).toMatchObject({ trace: CALLER })
-    expect(seen.get('run_trace')).toEqual(CALLER)
-    expect(dispatched.find((task) => task.runId === 'run_trace')?.trace).toEqual(CALLER)
-    expect((await looms.getRun('run_trace-child')).startIdentity?.trace).toEqual(CALLER)
+
+    const local = attempts.get('run_trace')
+
+    expect(local).toMatchObject({
+      runId: 'run_trace',
+      attempt: 1,
+      type: 'traced.observe',
+      tag: 'observe',
+    })
+
+    expect(local?.span).toMatchObject({
+      traceId: traceIdOf(CALLER),
+      parentSpanId: parentSpanIdOf(CALLER),
+      sampled: true,
+      run: CALLER,
+    })
+
+    expect(local?.span?.spanId).toBe(
+      attemptSpanId(traceIdOf(CALLER), {
+        runId: 'run_trace',
+        effectId: local?.effectId ?? '',
+        attempt: 1,
+      }),
+    )
+
+    expect(seen.get('run_trace')).toEqual(childTraceContext(CALLER, local?.span?.spanId ?? ''))
+    expect(seen.get('run_trace')?.tracestate).toBe(CALLER.tracestate)
+
+    const task = dispatched.find((entry) => entry.runId === 'run_trace')
+
+    expect(task?.trace).toEqual(CALLER)
+    expect(task?.tag).toBe('remote')
+
+    expect(task?.spanId).toBe(
+      attemptSpanId(traceIdOf(CALLER), {
+        runId: 'run_trace',
+        effectId: task?.effectId ?? '',
+        attempt: 1,
+      }),
+    )
+
+    expect(task?.spanId).not.toBe(local?.span?.spanId)
+
+    // A launched run is a child of the attempt that launched it.
+    const launchTrace = launchedUnder.get('run_trace')
+
+    expect(launchTrace && traceIdOf(launchTrace)).toBe(traceIdOf(CALLER))
+    expect(launchTrace && parentSpanIdOf(launchTrace)).not.toBe(parentSpanIdOf(CALLER))
+    expect((await looms.getRun('run_trace-child')).startIdentity?.trace).toEqual(launchTrace)
 
     const deadline = Date.now() + 2_000
 
@@ -151,7 +206,9 @@ describe('trace propagation', () => {
       await Bun.sleep(5)
     }
 
-    expect(seen.get('run_trace-child')).toEqual(CALLER)
+    expect(attempts.get('run_trace-child')?.span?.parentSpanId).toBe(
+      launchTrace && parentSpanIdOf(launchTrace),
+    )
 
     await looms.stop()
   })
@@ -190,6 +247,7 @@ describe('trace propagation', () => {
 
     expect(Predicate.isObject(started?.payload) && 'trace' in started.payload).toBe(false)
     expect(seen.get('run_invalid')).toBeNull()
+    expect(attempts.get('run_invalid')).toMatchObject({ attempt: 1, span: null })
     await looms.stop()
   })
 
@@ -239,7 +297,90 @@ describe('trace propagation', () => {
         : ''
 
     expect(state.status).toBe('completed')
-    expect((await looms.getRun(childRunId)).startIdentity?.trace).toEqual(CALLER)
+
+    const childTrace = (await looms.getRun(childRunId)).startIdentity?.trace
+
+    // The child's root is the parent's spawning attempt, in the parent's trace.
+    expect(childTrace && traceIdOf(childTrace)).toBe(traceIdOf(CALLER))
+    expect(childTrace?.tracestate).toBe(CALLER.tracestate)
+    expect(childTrace && parentSpanIdOf(childTrace)).not.toBe(parentSpanIdOf(CALLER))
+    await looms.stop()
+  })
+
+  test('a run without a trace dispatches its attempts without one', async () => {
+    const dispatched: EffectWorkerTask[] = []
+    const looms = tracedLooms(dispatched)
+
+    await looms.start(traced, { launch: false, override: false }, { runId: 'run_untraced' })
+
+    const task = dispatched.find((entry) => entry.runId === 'run_untraced')
+
+    expect(task).toBeDefined()
+    expect(task?.trace).toBeUndefined()
+    expect(task?.spanId).toBeUndefined()
+    expect(task?.tag).toBe('remote')
+    expect(seen.get('run_untraced')).toBeNull()
+    expect(attempts.get('run_untraced')?.span).toBeNull()
+    await looms.stop()
+  })
+
+  test('a retried local attempt gets a span of its own under the same run', async () => {
+    const flaky: EffectAttempt[] = []
+
+    const retried = defineEffect({
+      type: 'retried.work',
+      placement: 'local',
+      retry: { maxAttempts: 2, backoffMs: 1 },
+      execute: (_input, ctx) => {
+        flaky.push(ctx.attempt)
+
+        if (ctx.attempt.attempt === 1) {
+          throw new Error('first attempt fails')
+        }
+
+        return [{ type: 'retried.done', payload: {}, threadId: ctx.threadId }]
+      },
+    })
+
+    const retriedModule = defineRuntimeModule({
+      namespace: 'retried',
+      protocolVersion: '1.0.0',
+      events: defineEventCatalog('retried', { done: Schema.Struct({}) }),
+      threads: {
+        retried: defineThread({
+          kind: 'retried',
+          initialState: () => ({ done: false }),
+          step: (state, event) => (event.type === 'retried.done' ? { done: true } : state),
+          effects: (state) => (state.done ? [complete({})] : [invoke(retried, {}, 'work')]),
+        }),
+      },
+      effects: { retried },
+      definitions: [{ kind: 'retried', name: 'retried', version: 'v1' }],
+    })
+
+    const looms = createLooms({ modules: [retriedModule] })
+
+    const started = await looms.start(
+      { kind: 'retried', name: 'retried', version: 'v1' },
+      {},
+      { trace: CALLER },
+    )
+
+    const deadline = Date.now() + 2_000
+
+    while ((await looms.getRun(started.runId)).status !== 'completed' && Date.now() < deadline) {
+      await Bun.sleep(5)
+    }
+
+    expect(flaky.map((attempt) => attempt.attempt)).toEqual([1, 2])
+    expect(flaky[0]?.effectId).toBe(flaky[1]?.effectId ?? '')
+    expect(flaky[0]?.span?.spanId).not.toBe(flaky[1]?.span?.spanId)
+
+    expect(flaky.map((attempt) => attempt.span?.parentSpanId)).toEqual([
+      parentSpanIdOf(CALLER),
+      parentSpanIdOf(CALLER),
+    ])
+
     await looms.stop()
   })
 })

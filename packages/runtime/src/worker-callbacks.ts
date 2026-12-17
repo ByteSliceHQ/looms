@@ -21,6 +21,7 @@ import type { RunIngress } from './ingress'
 import { notifyObserver, type RuntimeObservation, type RuntimeObserver } from './observer'
 import type { RuntimeRepository } from './repository'
 import { planAttemptFailure } from './retry-policy'
+import { requestWakeAgain, type RunExecutionContexts } from './run-execution-context'
 import { SecretProviderError, type RunSecrets } from './run-secrets'
 import type { LoomsRuntime } from './types'
 
@@ -64,6 +65,7 @@ export interface WorkerCallbacksOptions {
   readonly registry: ComposedRegistry
   readonly repository: RuntimeRepository
   readonly withRunIngress: RunIngress
+  readonly executionContexts: RunExecutionContexts
   readonly observer?: RuntimeObserver
   readonly wake: LoomsRuntime['wake']
   readonly runSecrets: RunSecrets
@@ -300,6 +302,21 @@ function planWorkerCallback(input: {
 export function createWorkerCallbacks(options: WorkerCallbacksOptions) {
   const { registry, repository, withRunIngress } = options
 
+  // The callback's events are committed before it is answered. A wake that is already running
+  // is asked to plan again and takes them from there; joining it would hold the worker until
+  // every local effect the run has in flight settles, such as a shell step the same step
+  // scheduled beside this attempt. With no wake running, the callback drives one as before.
+  const wakeFor = (runId: string) => {
+    const context = options.executionContexts.get(runId)
+
+    if (context.waking) {
+      requestWakeAgain(context)
+      return Effect.void
+    }
+
+    return options.wake(runId)
+  }
+
   const applyWorkerCallback = (runId: string, callback: WorkerCallbackInput) =>
     withRunIngress(
       runId,
@@ -324,7 +341,7 @@ export function createWorkerCallbacks(options: WorkerCallbacksOptions) {
 
         return committed.value.result
       }),
-    ).pipe(Effect.tap((result) => (result.status === 'stale' ? Effect.void : options.wake(runId))))
+    ).pipe(Effect.tap((result) => (result.status === 'stale' ? Effect.void : wakeFor(runId))))
 
   const workerSecrets = (runId: string, callback: WorkerCallback) =>
     Effect.gen(function* () {

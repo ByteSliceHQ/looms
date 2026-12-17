@@ -4,6 +4,7 @@ import { Effect, Predicate, Schema } from 'effect'
 
 import { createLoomsClient } from '@looms/client'
 import {
+  attemptSpanId,
   complete,
   defineEffect,
   defineRuntimeModule,
@@ -14,6 +15,7 @@ import {
   type BlobStore,
   type JsonValue,
   type RetryPolicy,
+  type WorkerEffectContext,
 } from '@looms/core'
 import { bearerAuth, createLooms, type Looms, type SecretProvider } from '@looms/runtime'
 
@@ -29,6 +31,7 @@ import { cloudflareQueuePullSource, createQueuePullConsumer } from './queue-pull
 import { cloudflareQueueWorker, type QueueProducer } from './queue-worker'
 
 const WORKER_TOKEN = 'worker-token'
+const RUN_TRACEPARENT = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01'
 const SECRET = 'sk_live_never_logged'
 const definition = { kind: 'sandbox', name: 'sandbox', version: 'v1' }
 
@@ -222,6 +225,144 @@ describe('Cloudflare Queues effect transport', () => {
     expect(sent[0]?.trace?.traceparent).toContain('4bf92f3577b34da6a3ce929d0e0e4736')
     expect(sent[0]?.deadlines?.scheduleToStartAt).toBeGreaterThan(0)
     expect(queue.size()).toBe(0)
+    await looms.stop()
+  })
+
+  test('each attempt carries the run trace and a span of its own to the consumer', async () => {
+    const { looms, queue, sent, callbacks } = harness()
+    const contexts: WorkerEffectContext[] = []
+
+    const started = await looms.start(
+      definition,
+      { cmd: 'ls' },
+      { trace: { traceparent: RUN_TRACEPARENT, tracestate: 'congo=t61rcWkgMzE' } },
+    )
+
+    const consumer = createQueuePullConsumer({
+      source: queue,
+      callbacks,
+      handlers: {
+        'sandbox.exec': (task, ctx) => {
+          contexts.push(ctx)
+
+          if (task.attempt === 1) {
+            throw new Error('first attempt fails')
+          }
+
+          return done(task, ctx)
+        },
+      },
+    })
+
+    await waitFor(async () => (await status(looms, started.runId)) === 'completed')
+    await consumer.stop()
+
+    expect(sent.map((message) => message.attempt)).toEqual([1, 2])
+
+    for (const [index, message] of sent.entries()) {
+      const ctx = contexts[index]
+      const span = ctx?.attempt.span
+
+      expect(message.trace).toEqual({
+        traceparent: RUN_TRACEPARENT,
+        tracestate: 'congo=t61rcWkgMzE',
+      })
+
+      expect(message.tag).toBe('exec')
+      expect(message.spanId).toBe(span?.spanId)
+      expect(message.sentAt).toBeGreaterThan(0)
+      expect(span?.traceId).toBe('4bf92f3577b34da6a3ce929d0e0e4736')
+      expect(span?.parentSpanId).toBe('00f067aa0ba902b7')
+      expect(span?.sampled).toBe(true)
+
+      expect(ctx?.trace).toEqual({
+        traceparent: `00-4bf92f3577b34da6a3ce929d0e0e4736-${span?.spanId}-01`,
+        tracestate: 'congo=t61rcWkgMzE',
+      })
+
+      expect(ctx?.attempt).toMatchObject({
+        runId: started.runId,
+        effectId: message.effectId,
+        attempt: index + 1,
+        type: 'sandbox.exec',
+        tag: 'exec',
+      })
+    }
+
+    expect(sent[0]?.spanId).not.toBe(sent[1]?.spanId)
+    await looms.stop()
+  })
+
+  test('a run without a trace context runs its attempts with none', async () => {
+    const { looms, queue, sent, callbacks } = harness()
+    let seen: WorkerEffectContext | undefined
+
+    const started = await looms.start(definition, { cmd: 'ls' })
+
+    const consumer = createQueuePullConsumer({
+      source: queue,
+      callbacks,
+      handlers: {
+        'sandbox.exec': (task, ctx) => {
+          seen = ctx
+
+          return done(task, ctx)
+        },
+      },
+    })
+
+    await waitFor(async () => (await status(looms, started.runId)) === 'completed')
+    await consumer.stop()
+
+    expect(sent[0]?.trace).toBeUndefined()
+    expect(sent[0]?.spanId).toBeUndefined()
+    expect(seen?.trace).toBeNull()
+    expect(seen?.attempt).toMatchObject({ attempt: 1, type: 'sandbox.exec', span: null })
+    await looms.stop()
+  })
+
+  test('a consumer ignores a span id that is not one and derives the attempt span', async () => {
+    const { looms, queue, sent, callbacks } = harness({
+      producer: (memory, recorded) => ({
+        send: (message, options) => {
+          recorded.push(message)
+
+          return memory.send({ ...message, spanId: 'not-a-span' }, options)
+        },
+      }),
+    })
+
+    let seen: WorkerEffectContext | undefined
+
+    const started = await looms.start(
+      definition,
+      { cmd: 'ls' },
+      { trace: { traceparent: RUN_TRACEPARENT } },
+    )
+
+    const consumer = createQueuePullConsumer({
+      source: queue,
+      callbacks,
+      handlers: {
+        'sandbox.exec': (task, ctx) => {
+          seen = ctx
+
+          return done(task, ctx)
+        },
+      },
+    })
+
+    await waitFor(async () => (await status(looms, started.runId)) === 'completed')
+    await consumer.stop()
+
+    const derived = attemptSpanId('4bf92f3577b34da6a3ce929d0e0e4736', {
+      runId: started.runId,
+      effectId: sent[0]?.effectId ?? '',
+      attempt: 1,
+    })
+
+    expect(seen?.attempt.span?.spanId).toBe(derived)
+    expect(sent[0]?.spanId).toBe(derived)
     await looms.stop()
   })
 

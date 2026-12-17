@@ -23,7 +23,10 @@ const QueueEffectMessageSchema = Schema.Struct({
   causingEventId: Schema.String,
   attributes: Schema.optional(RunAttributesSchema),
   details: Schema.optional(Schema.Json),
+  tag: Schema.optional(Schema.String),
   trace: Schema.optional(TraceContextSchema),
+  spanId: Schema.optional(Schema.String),
+  sentAt: Schema.optional(Schema.Finite),
   deadlines: Schema.optional(
     Schema.Struct({
       scheduleToStartAt: Schema.optional(Schema.Finite),
@@ -53,7 +56,17 @@ export interface QueueEffectMessage {
   readonly attributes?: RunAttributes
   /** Progress from the previous attempt's last heartbeat. */
   readonly details?: JsonValue
+  /** The invoke tag when the effect has one. */
+  readonly tag?: string
+  /** The run's W3C trace context: its parent is the run's span. */
   readonly trace?: TraceContext
+  /** The attempt's own span id, a child of the run's span. Present with `trace`. */
+  readonly spanId?: string
+  /**
+   * When the host sent the message, in epoch milliseconds. Its gap to the consumer's start is the
+   * time the attempt waited in the queue. Absent on messages from hosts older than 0.40.0.
+   */
+  readonly sentAt?: number
   readonly deadlines?: EffectWorkerDeadlines
 }
 

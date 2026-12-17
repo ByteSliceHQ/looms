@@ -1,4 +1,4 @@
-import { Data, Effect, type Types } from 'effect'
+import { Clock, Data, Effect, type Types } from 'effect'
 
 import { claimJson, utf8JsonBytes, type BlobStore, type WorkerEffectDefinition } from '@looms/core'
 import type { EffectWorker, EffectWorkerTask } from '@looms/runtime'
@@ -78,6 +78,14 @@ function queueMessage(
   task: EffectWorkerTask,
   options: CloudflareQueueWorkerOptions,
 ): Effect.Effect<QueueEffectMessage, QueueDispatchError> {
+  return Effect.flatMap(Clock.currentTimeMillis, (sentAt) => sizedMessage(task, options, sentAt))
+}
+
+function sizedMessage(
+  task: EffectWorkerTask,
+  options: CloudflareQueueWorkerOptions,
+  sentAt: number,
+): Effect.Effect<QueueEffectMessage, QueueDispatchError> {
   const message: Types.Mutable<QueueEffectMessage> = {
     v: 1,
     runId: task.runId,
@@ -86,6 +94,7 @@ function queueMessage(
     type: task.type,
     threadId: task.threadId,
     causingEventId: task.causingEventId,
+    sentAt,
   }
 
   if (task.attributes !== undefined) {
@@ -96,8 +105,16 @@ function queueMessage(
     message.details = task.details
   }
 
+  if (task.tag !== undefined) {
+    message.tag = task.tag
+  }
+
   if (task.trace) {
     message.trace = task.trace
+
+    if (task.spanId !== undefined) {
+      message.spanId = task.spanId
+    }
   }
 
   if (task.deadlines) {

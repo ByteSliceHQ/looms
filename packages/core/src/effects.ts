@@ -10,7 +10,7 @@ import {
   type InvalidInputError,
   type SchemaInput,
 } from './schema'
-import type { TraceContext } from './trace'
+import type { EffectAttempt, TraceContext } from './trace'
 import { asJson, type JsonValue } from './types'
 
 export type WaitOnEvent = {
@@ -211,6 +211,11 @@ export function isWaitOnEvent(on: WaitCondition): on is WaitOnEvent {
   return 'type' in on
 }
 
+/** The effect's tag when it is a string: an invoke's tag, which workflows set per node run. */
+export function effectTag(effect: RuntimeEffect): string | undefined {
+  return 'tag' in effect && Predicate.isString(effect.tag) ? effect.tag : undefined
+}
+
 /** When a deferred invoke becomes runnable, or undefined for effects that run immediately. */
 export function deferredUntil(effect: RuntimeEffect): number | undefined {
   if (isPrimitiveEffect(effect) || effect.at === undefined) {
@@ -244,8 +249,13 @@ export interface EffectContextBase {
    * On a durable worker transport this is loaded before the handler runs (same shape as local).
    */
   readonly secrets: SecretContext
-  /** The W3C trace context of the caller that started the run, to parent spans the handler starts. */
+  /**
+   * The W3C trace context to open the handler's spans under: the run's trace, with this attempt's
+   * span as the parent. Null when the run has no trace context. `attempt.span` has both ids.
+   */
   readonly trace: TraceContext | null
+  /** This attempt and the ids to tag its spans with. */
+  readonly attempt: EffectAttempt
   /** The id format the host was configured with. */
   readonly ids: LoomsIds
 }

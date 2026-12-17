@@ -1,5 +1,62 @@
 # @swirls/looms
 
+## 0.40.3
+
+### Patch Changes
+
+- 7822f6b: A step's waits are registered before its worker attempts are dispatched.
+
+  Since 0.40.1 a worker's callbacks no longer wait for the run's running wake. A step that invokes a worker effect and waits for the event its worker signals (`[invoke(remote), wait(...)]`) used to have its wait registered before the worker's `started` callback was answered. A fast worker could now signal before the wait existed, and the run waited forever.
+
+  Now, before a wake dispatches worker attempts, it registers every `runtime.wait` that leads its (thread, causing event) group, in process and in order. The rest of each group, such as a slow local effect, still runs after the dispatch, so a worker attempt does not wait for it.
+
+## 0.40.2
+
+### Patch Changes
+
+- 850a768: A started run now holds what its start supplied before anything can wake it. A start decided and sealed the run's secrets only after it appended the run, and sealing awaits. On a Durable Object with projectors, the append arms the alarm to fire at once, so the run could wake in that gap. Its first attempt then found nothing held, and a host that minted a credential ahead minted a second one. The start now decides and seals while it plans, and stores the result right after the append, with nothing that awaits in between. `RunSecrets` gains `prepareProvision`, which returns that write.
+
+## 0.40.1
+
+### Patch Changes
+
+- d9df102: A worker's callback is answered as soon as its events are committed, even while the run's wake is running local effects.
+
+  A `started`, `heartbeat`, `complete` or `failed` callback used to join the run's running wake, and so waited until every local effect that wake had in flight settled. A worker attempt scheduled beside a slow local effect in the same step (a remote node beside a shell step run in the run's own object) could not start until that local effect finished: the queued message waited in the consumer's `started` callback, and the attempt's queue wait grew to the local effect's length.
+
+  Now a callback that finds a wake running asks it to plan again, which picks up the callback's events, and answers at once. With no wake running, the callback drives one as before.
+
+## 0.40.0
+
+### Minor Changes
+
+- 5765ead: Every effect attempt has a span of its own in its run's trace, and every transport carries it to the code that runs the attempt.
+
+  - The attempt's span is a child of the run's span (the parent the run's `traceparent` names). Its id is derived from the trace, run, effect and attempt, so a redelivered attempt keeps it and a retry gets a new one.
+  - `EffectWorkerTask` and the Cloudflare Queue message (and so any transport that sends it, such as a JetStream stream) carry the run's `trace`, the attempt's `spanId` and the effect's invoke `tag`.
+  - Effect handlers, local and on the queue consumer, get `ctx.attempt`: `runId`, `effectId`, `attempt`, `type`, `tag`, and `span` with `traceId`, `spanId`, `parentSpanId`, `sampled`, the handler `context` and the `run` context. `span` is null when the run has no trace context.
+  - New in `@swirls/looms` core: `effectAttempt`, `effectAttemptSpan`, `attemptSpanId`, `childTraceContext`, `traceIdOf`, `parentSpanIdOf`, `isSpanId`, `effectAttemptAttributes` (span attributes `looms.run_id`, `looms.effect_id`, `looms.attempt`, `looms.effect_type`, `looms.effect_tag`) and `effectTag`. W3C strings only; Looms still exports no spans.
+
+  Breaking: `ctx.trace` in an effect handler is now the attempt's context, whose parent is the attempt's span, not the run's context; the run's is `ctx.attempt.span.run`. A run an effect launches inherits the launching attempt's context, so it nests under that attempt instead of beside it. A host that wants the attempt span in its trace records it with `ctx.attempt.span.spanId`; otherwise the handler's spans name a parent that is never exported. Code that builds an `EffectContext` by hand must add `attempt`.
+
+- e3c94bb: An agent whose model reply is cut off at the output limit goes on instead of ending its work.
+
+  - Before, a reply that reached the model's output limit with no complete tool call was taken for the agent's final answer: the run completed, or the conversation got an `answered` reply, with half a text or none. Now the agent keeps the text and takes another turn. That call ends with a note that tells the model its reply was cut off, that an unfinished tool call was not run and would be cut off again, and to do less in one reply. The note is not added to the conversation.
+  - The reply and the thread's output hold the whole text, from the first cut-off reply to the one that finished it.
+  - Three cut-off replies in a row end the exchange with a `failed` reply that says the model reached its output limit. A one-task agent's thread fails. These turns count toward `maxTurns`, and `stopWhen` still ends the exchange where it says to.
+  - `AgentTurnResult` has an optional `finishReason`, which `vercelLlm` fills in for streamed and non-streamed calls. `vercelLlm` also leaves out a tool call the limit cut off partway, which used to be requested with its unfinished input. A custom `LlmAdapter` or `runTurn` gets the new behavior by returning `finishReason: 'length'`.
+  - Each cut-off reply is recorded as the new durable event `agent.turn.cut_off`, with `turn`, `count` and `continues`.
+
+  An agent that relied on a low output limit to shorten its answers now gets up to two more turns, and fails if none of them finishes. Ask for a short answer in its instructions, or end the exchange with `stopWhen`.
+
+- 9b4778b: A queued effect attempt says when it was sent, so a consumer can measure how long it waited.
+
+  - `QueueEffectMessage` has an optional `sentAt`, in epoch milliseconds, which `cloudflareQueueWorker` sets from the Effect clock when it builds the message. Any transport that sends this message, such as a JetStream stream, carries it.
+  - A queue consumer's `QueueTask` has the same `sentAt`. Its gap to the handler's start is the attempt's time in the queue.
+  - Messages from an older host have no `sentAt`, and the consumer reads them as before.
+
+  A run's record says when it started: `RunState.startIdentity.startedAt` is the `ts` of its `runtime.run.started` event, in epoch milliseconds. With `startIdentity.trace`, a host can record the run's own span when it ends. A snapshot written before this reads it as null. Code that builds a `RunStartIdentity` by hand must add `startedAt`.
+
 ## 0.39.0
 
 ### Minor Changes

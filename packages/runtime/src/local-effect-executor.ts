@@ -3,6 +3,8 @@ import { Effect, Option, Predicate, type Context, type ManagedRuntime } from 'ef
 import {
   createEvent,
   DEFAULT_DEFINITION_VERSION,
+  effectAttempt,
+  effectTag,
   validateEventInput,
   withdrawnError,
   type ComposedRegistry,
@@ -46,8 +48,8 @@ export interface LocalEffectExecutorOptions {
 }
 
 /**
- * Run-level values every effect sees. Runs the effects launch inherit the attributes and trace
- * unless the launch overrides them. Secrets are never inherited: a launched run is supplied with
+ * Run-level values every effect sees. Runs the effects launch inherit the attributes, and the
+ * launching attempt's trace context, unless the launch overrides them. Secrets are never inherited: a launched run is supplied with
  * what the launch passes, or else with what the secret provider decides.
  */
 export interface RunContext {
@@ -95,6 +97,7 @@ function launcherFor(
   item: OutstandingEffect,
   launched: EventEnvelope[],
   ids: LoomsIds,
+  trace: TraceContext | null,
 ): RunLauncher {
   const launchedBy: RunLaunchSource = {
     runId,
@@ -129,7 +132,7 @@ function launcherFor(
             correlationId: context.correlationId,
             attributes,
             secrets,
-            trace: args.trace ?? context.trace ?? undefined,
+            trace: args.trace ?? trace ?? undefined,
           }),
         ),
         Effect.tap(() =>
@@ -250,6 +253,16 @@ export function executeLocalEffects(
             continue
           }
 
+          const current = effectAttempt({
+            runId: input.runId,
+            effectId: item.effectId,
+            attempt: attemptNumber,
+            type: item.effect.type,
+            tag: effectTag(item.effect),
+            trace: input.context.trace,
+          })
+
+          const attemptTrace = current.span?.context ?? null
           const controller = makeAbortController()
           let attemptOpen = true
 
@@ -280,7 +293,15 @@ export function executeLocalEffects(
             registry,
             services,
             definitionResolver,
-            launcherFor(launcher, input.runId, input.context, item, launched, registry.ids),
+            launcherFor(
+              launcher,
+              input.runId,
+              input.context,
+              item,
+              launched,
+              registry.ids,
+              attemptTrace,
+            ),
             item.effect,
             {
               placement: 'local',
@@ -290,7 +311,8 @@ export function executeLocalEffects(
               causingEventId: item.causingEventId,
               attributes: input.context.attributes,
               secrets: admission.secrets,
-              trace: input.context.trace,
+              trace: attemptTrace,
+              attempt: current,
               signal: controller.signal,
               ids: registry.ids,
               heartbeat: () => Promise.resolve(),
