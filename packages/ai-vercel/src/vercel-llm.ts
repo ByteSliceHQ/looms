@@ -8,7 +8,13 @@ import {
 } from 'ai'
 import { Data, Effect, Option, Predicate, Stream } from 'effect'
 
-import type { AgentTurnResult, LlmAdapter, LlmToolSpec } from '@looms/agent'
+import type {
+  AgentFinishReason,
+  AgentTurnResult,
+  LlmAdapter,
+  LlmToolSpec,
+  ToolCall,
+} from '@looms/agent'
 import { asJson, type JsonValue } from '@looms/core'
 
 import {
@@ -70,6 +76,34 @@ function toolCallInput(call: { input?: unknown }): JsonValue {
   return asJson(input ?? {})
 }
 
+/**
+ * The tool calls of a reply. One the output limit cut off is left out, since it was never
+ * finished: the AI SDK gives it as an invalid call whose input is still the text it could not
+ * parse. An invalid call with whole input, such as one to an unknown tool, is kept.
+ */
+function finishedToolCalls(
+  calls: ReadonlyArray<{
+    readonly toolCallId: string
+    readonly toolName: string
+    readonly input?: unknown
+    readonly invalid?: boolean
+  }>,
+  finishReason: AgentFinishReason,
+): ToolCall[] {
+  return toLoomsToolCalls(
+    calls
+      .filter(
+        (call) =>
+          finishReason !== 'length' || call.invalid !== true || !Predicate.isString(call.input),
+      )
+      .map((call) => ({
+        toolCallId: call.toolCallId,
+        toolName: call.toolName,
+        input: toolCallInput(call),
+      })),
+  )
+}
+
 export function vercelLlm(options: VercelLlmOptions): LlmAdapter {
   const streamEnabled = options.stream !== false
 
@@ -123,7 +157,7 @@ export function vercelLlm(options: VercelLlmOptions): LlmAdapter {
             )
 
             const streamed = yield* Effect.tryPromise({
-              try: () => Promise.all([result.text, result.toolCalls]),
+              try: () => Promise.all([result.text, result.toolCalls, result.finishReason]),
               catch: (cause) => new VercelLlmError(cause),
             }).pipe(
               Effect.asSome,
@@ -134,19 +168,13 @@ export function vercelLlm(options: VercelLlmOptions): LlmAdapter {
             )
 
             if (Option.isSome(streamed)) {
-              const [text, rawToolCalls] = streamed.value
-
-              const toolCalls = toLoomsToolCalls(
-                rawToolCalls.map((call) => ({
-                  toolCallId: call.toolCallId,
-                  toolName: call.toolName,
-                  input: toolCallInput(call),
-                })),
-              )
+              const [text, rawToolCalls, finishReason] = streamed.value
+              const toolCalls = finishedToolCalls(rawToolCalls, finishReason)
 
               return {
                 message: { role: 'assistant', content: text, toolCalls },
                 toolCalls,
+                finishReason,
                 usage: { input: 0, output: text.length },
               }
             }
@@ -175,17 +203,12 @@ export function vercelLlm(options: VercelLlmOptions): LlmAdapter {
                 catch: (cause) => new VercelLlmError(cause),
               })
 
-          const toolCalls = toLoomsToolCalls(
-            result.toolCalls.map((call) => ({
-              toolCallId: call.toolCallId,
-              toolName: call.toolName,
-              input: toolCallInput(call),
-            })),
-          )
+          const toolCalls = finishedToolCalls(result.toolCalls, result.finishReason)
 
           return {
             message: { role: 'assistant', content: result.text, toolCalls },
             toolCalls,
+            finishReason: result.finishReason,
             usage: {
               input: result.usage?.inputTokens ?? 0,
               output: result.usage?.outputTokens ?? result.text.length,

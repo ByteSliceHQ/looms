@@ -230,6 +230,14 @@ await looms.signal(runId, [
         how long to wait. A call that still fails ends the exchange the way the turn limit does.
       </p>
       <p>
+        A reply that reaches the model's output limit before it calls a tool is not taken for the
+        answer. The agent keeps its text, records <code>agent.turn.cut_off</code>, and takes another
+        turn in which the model is told it was cut off and to do less in one reply. Three in a row
+        end the exchange the way the turn limit does. <code>vercelLlm</code> reports why a reply
+        ended; a custom adapter returns <code>finishReason: 'length'</code> for one that was cut
+        off.
+      </p>
+      <p>
         Use <code>looms.cancel(runId, threadId?)</code> to request cancellation. External operations
         already accepted by another system cannot be undone by cancellation. Tool handlers receive
         an abort signal where available; forward it to cancellable I/O. Inspect failure events and

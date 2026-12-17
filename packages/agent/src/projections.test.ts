@@ -93,6 +93,12 @@ describe('agent projections with Effect schemas', () => {
     expect(activity(...started, answered)).toBe(false)
     expect(activity(...started, at('agent.turn.stopped', {}))).toBe(false)
 
+    const cutOff = (continues: boolean) =>
+      at('agent.turn.cut_off', { turn: 1, count: 1, continues })
+
+    expect(activity(...started, answered, cutOff(true))).toBe(true)
+    expect(activity(...started, answered, cutOff(false))).toBe(false)
+
     expect(activity(...started, answered, at('agent.message.received', {}, 'thr_child'))).toBe(
       false,
     )

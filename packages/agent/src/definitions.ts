@@ -336,8 +336,25 @@ export interface AgentToolResolutionContext<TInput = JsonValue> extends AgentRun
   readonly ids: LoomsIds
 }
 
+/**
+ * Why the model ended a reply. `length` is its output limit: the reply is cut off wherever it had
+ * got to, and a tool call it had not finished is not in it.
+ */
+export type AgentFinishReason =
+  | 'stop'
+  | 'length'
+  | 'content-filter'
+  | 'tool-calls'
+  | 'error'
+  | 'other'
+
 export interface AgentTurnResult<TOutput extends JsonValue = JsonValue> {
   message: Message
+  /**
+   * Why the reply ended. A reply that ended on `length` with no tool calls is not taken for the
+   * agent's answer: the agent goes on in another turn. Absent, the reply is taken as finished.
+   */
+  finishReason?: AgentFinishReason
   toolCalls?: ToolCall[]
   done?: boolean
   output?: TOutput

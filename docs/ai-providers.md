@@ -91,6 +91,14 @@ defineAgent({
 - `stopWhen` completes the run gracefully (for example after an `answer` tool).
 - Tools can be functions, other agents, workflows, evaluators, or `gate()` approvals.
 
+### Replies cut off at the output limit
+
+A reply that reaches the model's output limit before it calls a tool is half a reply, so it does not end the agent's work. Looms keeps its text, records `agent.turn.cut_off`, and starts another turn whose call ends with a note: the reply was cut off, an unfinished tool call was not run and the same call would be cut off again, and the model should do less in one reply and write a large file a part at a time. The note is for that one call and is not added to the conversation. When the agent then answers, its reply and output are the whole text, from the first cut-off reply on.
+
+Three cut-off replies in a row end the exchange with a `failed` reply that names the output limit. These turns count toward `maxTurns`, and `stopWhen` still ends the exchange where it says to. A cut-off reply that has complete tool calls runs them like any other.
+
+This relies on `finishReason` in what the adapter returns. `vercelLlm` sets it. A custom adapter or `runTurn` should return `finishReason: 'length'` for such a reply and leave out a tool call the model had not finished; without a `finishReason`, a reply with no tool calls is taken as the answer.
+
 ## Structured output, compaction, and turn hooks
 
 ### Structured output

@@ -13,6 +13,7 @@ import {
   AgentToolCallRequestedPayloadSchema,
   AgentToolProgressPayloadSchema,
   AgentToolResultPayloadSchema,
+  AgentTurnCutOffPayloadSchema,
   AgentTurnRetryingPayloadSchema,
   AgentTurnStartedPayloadSchema,
   AgentTurnTextDeltaPayloadSchema,
@@ -119,6 +120,7 @@ const readSteered = decode(AgentSteeredPayloadSchema)
 const readTurnStarted = decode(AgentTurnStartedPayloadSchema)
 const readDelta = decode(AgentTurnTextDeltaPayloadSchema)
 const readRetrying = decode(AgentTurnRetryingPayloadSchema)
+const readCutOff = decode(AgentTurnCutOffPayloadSchema)
 const readMessage = decode(AgentMessageEventPayloadSchema)
 const readRequested = decode(AgentToolCallRequestedPayloadSchema)
 const readProgress = decode(AgentToolProgressPayloadSchema)
@@ -356,6 +358,24 @@ function reduceView(state: AgentConversationView, event: AnyEventEnvelope): Agen
         usage:
           message.usage === undefined ? state.usage : addTokenTotals(state.usage, message.usage),
       }
+    }
+
+    case 'agent.turn.cut_off': {
+      const cutOff = readCutOff(event)
+
+      // A reply cut off before it said anything has nothing to show.
+      return cutOff === undefined
+        ? state
+        : {
+            ...state,
+            items: state.items.filter(
+              (item) =>
+                item.kind !== 'assistant' ||
+                item.turn !== cutOff.turn ||
+                item.text.trim() !== '' ||
+                item.toolCalls.length > 0,
+            ),
+          }
     }
 
     case 'agent.tool_call.requested': {

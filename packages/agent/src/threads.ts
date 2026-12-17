@@ -25,7 +25,7 @@ import {
 import { STRUCTURED_OUTPUT_TOOL_NAME } from './definitions'
 import { AGENT_DEPTH_ATTRIBUTE, callLlmEffect, executeToolEffect } from './effects'
 import { agentModule } from './scope'
-import { closeOpenToolCalls, insertToolResult } from './transcript'
+import { closeOpenToolCalls, dropEmptyReply, insertToolResult } from './transcript'
 import { AgentStateSchema, attachmentsField, inputToLines } from './types'
 import type { AgentState, Message, ToolCall } from './types'
 
@@ -117,6 +117,7 @@ function abandonTurn(state: AgentState): AgentState {
     needsLlmCall: false,
     deferWake: false,
     midCallMessages: [],
+    cutOff: undefined,
     abandonedChildThreadIds: [
       ...(state.abandonedChildThreadIds ?? []),
       ...state.pendingSpawns.flatMap((item) =>
@@ -246,6 +247,7 @@ export const agentThread = agentModule.thread({
         return {
           ...state,
           closesAt: event.payload.closesAt,
+          cutOff: undefined,
           awaitingReply: (state.awaitingReply ?? []).filter((id) => !answered.includes(id)),
           // A stopped turn's reply is emitted from `pendingEmits`; once it lands it is sent.
           pendingEmits: state.pendingEmits.filter(
@@ -262,10 +264,32 @@ export const agentThread = agentModule.thread({
         }
       }
 
+      case 'agent.turn.cut_off': {
+        // The reply's `agent.message` comes just before this event.
+        const reply = state.lines.at(-1)?.content ?? ''
+        const lines = dropEmptyReply(state.lines)
+
+        if (!event.payload.continues) {
+          return { ...state, lines }
+        }
+
+        return {
+          ...state,
+          lines,
+          cutOff: {
+            count: event.payload.count,
+            text: `${state.cutOff?.text ?? ''}${reply.trim() === '' ? '' : reply}`,
+          },
+          // The next turn starts once this one's events are all applied.
+          deferWake: true,
+        }
+      }
+
       case 'agent.tool_call.requested': {
         const { toolCall } = event.payload
         return {
           ...state,
+          cutOff: undefined,
           lines: attachToolCall(state.lines, toolCall),
           pendingToolCalls: [...state.pendingToolCalls, toolCall],
           executingToolCalls: [...state.executingToolCalls, toolCall],
@@ -661,6 +685,7 @@ export const agentThread = agentModule.thread({
             lastInputTokens: state.lastInputTokens,
             consumedSteerMessageIds: state.consumedSteerMessageIds,
             awaitingReply: state.awaitingReply ?? [],
+            cutOff: state.cutOff,
           },
           `llm_turn_${state.turn + 1}`,
         ),
