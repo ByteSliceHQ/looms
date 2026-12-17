@@ -466,6 +466,7 @@ export function createRuntime<const TModules extends readonly AnyRuntimeModule[]
     registry,
     repository,
     withRunIngress,
+    executionContexts,
     observer: options.observer,
     wake: wakeEngine,
     runSecrets,
