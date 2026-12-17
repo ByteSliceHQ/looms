@@ -3,7 +3,7 @@ import { describe, expect, test } from 'bun:test'
 import { generateText, simulateReadableStream } from 'ai'
 import { MockLanguageModelV3 } from 'ai/test'
 
-import type { AgentRunContext, Message } from '@looms/agent'
+import type { AgentRunContext, LlmCompleteArgs, Message } from '@looms/agent'
 
 import { resolveAttachments, toModelMessages } from './messages'
 import { vercelLlm } from './vercel-llm'
@@ -436,5 +436,127 @@ describe.each([
     )
 
     expect(result.toolCalls?.map((call) => call.id)).toEqual(['bad'])
+  })
+})
+
+type ProviderUsage = Awaited<ReturnType<MockLanguageModelV3['doGenerate']>>['usage']
+
+/** A model that answers `hello` and reports `usage`, and `modelId` when the provider names one. */
+function reporting(usage: ProviderUsage, modelId?: string) {
+  return new MockLanguageModelV3({
+    modelId: 'asked-for',
+    doGenerate: async () => ({
+      finishReason: finishReason('stop'),
+      usage,
+      content: [{ type: 'text', text: 'hello' }],
+      response: { modelId },
+      warnings: [],
+    }),
+    doStream: async () => ({
+      stream: simulateReadableStream({
+        chunks: [
+          { type: 'stream-start' as const, warnings: [] },
+          { type: 'response-metadata' as const, modelId },
+          { type: 'text-start' as const, id: 't' },
+          { type: 'text-delta' as const, id: 't', delta: 'hello' },
+          { type: 'text-end' as const, id: 't' },
+          { type: 'finish' as const, finishReason: finishReason('stop'), usage },
+        ],
+      }),
+    }),
+  })
+}
+
+describe.each([
+  ['streamed', true],
+  ['not streamed', false],
+] as const)('settings and usage, %s', (_name, stream) => {
+  const complete = (model: MockLanguageModelV3, args?: Partial<LlmCompleteArgs>) =>
+    vercelLlm({ model, stream }).complete({
+      run,
+      agent: { name: 'helper', version: '1' },
+      turn: 1,
+      input: null,
+      instructions: 'help',
+      messages: [{ role: 'user', content: 'hi' }],
+      tools: [],
+      onTextDelta: () => undefined,
+      ...args,
+    })
+
+  /** The one call the model got, by the path under test. */
+  const callTo = (model: MockLanguageModelV3) => {
+    expect(model.doStreamCalls).toHaveLength(stream ? 1 : 0)
+    expect(model.doGenerateCalls).toHaveLength(stream ? 0 : 1)
+
+    return stream ? model.doStreamCalls[0] : model.doGenerateCalls[0]
+  }
+
+  const settings = { temperature: 0.2, maxTokens: 512 }
+
+  const toolSpecs = [
+    { name: 'write', description: 'Write a file', inputJsonSchema: { type: 'object' } },
+  ]
+
+  test.each([
+    ['without tools', undefined],
+    ['with tools', toolSpecs],
+  ])('sends the agent settings to the model %s', async (_tools, specs) => {
+    const model = reporting(modelUsage(1, 1))
+    await complete(model, { settings, toolSpecs: specs })
+
+    expect(callTo(model)).toMatchObject({ temperature: 0.2, maxOutputTokens: 512 })
+  })
+
+  test('leaves the settings an agent does not have to the provider', async () => {
+    const model = reporting(modelUsage(1, 1))
+    await complete(model)
+
+    expect(callTo(model)?.temperature).toBeUndefined()
+    expect(callTo(model)?.maxOutputTokens).toBeUndefined()
+  })
+
+  test('reports the tokens, cache, reasoning and model of the call', async () => {
+    const model = reporting(
+      {
+        inputTokens: { total: 1200, noCache: 150, cacheRead: 1000, cacheWrite: 50 },
+        outputTokens: { total: 90, text: 30, reasoning: 60 },
+      },
+      'served-by',
+    )
+
+    expect((await complete(model)).usage).toStrictEqual({
+      input: 1200,
+      output: 90,
+      cacheRead: 1000,
+      cacheWrite: 50,
+      reasoning: 60,
+      model: 'served-by',
+    })
+  })
+
+  test('leaves out the parts the provider does not report', async () => {
+    expect((await complete(reporting(modelUsage(40, 7)))).usage).toStrictEqual({
+      input: 40,
+      output: 7,
+      model: 'asked-for',
+    })
+  })
+
+  test('reports no usage when the provider reports no tokens', async () => {
+    const model = reporting({
+      inputTokens: {
+        total: undefined,
+        noCache: undefined,
+        cacheRead: undefined,
+        cacheWrite: undefined,
+      },
+      outputTokens: { total: undefined, text: undefined, reasoning: undefined },
+    })
+
+    const result = await complete(model)
+
+    expect(result.message.content).toBe('hello')
+    expect(result.usage).toBeUndefined()
   })
 })
