@@ -5,6 +5,8 @@ import {
   tool,
   type JSONSchema7,
   type LanguageModel,
+  type LanguageModelUsage,
+  type ToolSet,
 } from 'ai'
 import { Data, Effect, Option, Predicate, Stream } from 'effect'
 
@@ -13,6 +15,7 @@ import type {
   AgentTurnResult,
   LlmAdapter,
   LlmToolSpec,
+  TokenUsage,
   ToolCall,
 } from '@looms/agent'
 import { asJson, type JsonValue } from '@looms/core'
@@ -42,7 +45,7 @@ function isJsonSchema(value: unknown): value is JSONSchema7 {
   return Predicate.isReadonlyObject(value) && !Array.isArray(value)
 }
 
-function toAiTools(specs: ReadonlyArray<LlmToolSpec>) {
+function toAiTools(specs: ReadonlyArray<LlmToolSpec>): ToolSet {
   return Object.fromEntries(
     specs.map((spec) => {
       if (!isJsonSchema(spec.inputJsonSchema)) {
@@ -104,6 +107,30 @@ function finishedToolCalls(
   )
 }
 
+/**
+ * What a call used, with only the parts the provider reported. Undefined when it reported no
+ * tokens at all, so that no made-up count reaches the run's totals or `compactAt`.
+ */
+function reportedUsage(usage: LanguageModelUsage, model: string): TokenUsage | undefined {
+  const { inputTokens, outputTokens } = usage
+
+  if (inputTokens === undefined && outputTokens === undefined) {
+    return undefined
+  }
+
+  const { cacheReadTokens, cacheWriteTokens } = usage.inputTokenDetails
+  const { reasoningTokens } = usage.outputTokenDetails
+
+  return {
+    input: inputTokens ?? 0,
+    output: outputTokens ?? 0,
+    ...(cacheReadTokens !== undefined && { cacheRead: cacheReadTokens }),
+    ...(cacheWriteTokens !== undefined && { cacheWrite: cacheWriteTokens }),
+    ...(reasoningTokens !== undefined && { reasoning: reasoningTokens }),
+    model,
+  }
+}
+
 export function vercelLlm(options: VercelLlmOptions): LlmAdapter {
   const streamEnabled = options.stream !== false
 
@@ -125,21 +152,18 @@ export function vercelLlm(options: VercelLlmOptions): LlmAdapter {
           const tools =
             args.toolSpecs && args.toolSpecs.length > 0 ? toAiTools(args.toolSpecs) : undefined
 
+          const request = {
+            model: options.model,
+            instructions: args.instructions,
+            messages,
+            tools,
+            abortSignal: args.signal,
+            temperature: args.settings?.temperature,
+            maxOutputTokens: args.settings?.maxTokens,
+          }
+
           if (streamEnabled && args.onTextDelta) {
-            const result = tools
-              ? streamText({
-                  model: options.model,
-                  instructions: args.instructions,
-                  messages,
-                  abortSignal: args.signal,
-                  tools,
-                })
-              : streamText({
-                  model: options.model,
-                  instructions: args.instructions,
-                  messages,
-                  abortSignal: args.signal,
-                })
+            const result = streamText(request)
 
             yield* Stream.fromAsyncIterable(
               result.fullStream,
@@ -157,7 +181,14 @@ export function vercelLlm(options: VercelLlmOptions): LlmAdapter {
             )
 
             const streamed = yield* Effect.tryPromise({
-              try: () => Promise.all([result.text, result.toolCalls, result.finishReason]),
+              try: () =>
+                Promise.all([
+                  result.text,
+                  result.toolCalls,
+                  result.finishReason,
+                  result.usage,
+                  result.finalStep,
+                ]),
               catch: (cause) => new VercelLlmError(cause),
             }).pipe(
               Effect.asSome,
@@ -168,40 +199,22 @@ export function vercelLlm(options: VercelLlmOptions): LlmAdapter {
             )
 
             if (Option.isSome(streamed)) {
-              const [text, rawToolCalls, finishReason] = streamed.value
+              const [text, rawToolCalls, finishReason, usage, finalStep] = streamed.value
               const toolCalls = finishedToolCalls(rawToolCalls, finishReason)
 
               return {
                 message: { role: 'assistant', content: text, toolCalls },
                 toolCalls,
                 finishReason,
-                usage: { input: 0, output: text.length },
+                usage: reportedUsage(usage, finalStep.response.modelId),
               }
             }
           }
 
-          const result = tools
-            ? yield* Effect.tryPromise({
-                try: () =>
-                  generateText({
-                    model: options.model,
-                    instructions: args.instructions,
-                    messages,
-                    abortSignal: args.signal,
-                    tools,
-                  }),
-                catch: (cause) => new VercelLlmError(cause),
-              })
-            : yield* Effect.tryPromise({
-                try: () =>
-                  generateText({
-                    model: options.model,
-                    instructions: args.instructions,
-                    messages,
-                    abortSignal: args.signal,
-                  }),
-                catch: (cause) => new VercelLlmError(cause),
-              })
+          const result = yield* Effect.tryPromise({
+            try: () => generateText(request),
+            catch: (cause) => new VercelLlmError(cause),
+          })
 
           const toolCalls = finishedToolCalls(result.toolCalls, result.finishReason)
 
@@ -209,10 +222,7 @@ export function vercelLlm(options: VercelLlmOptions): LlmAdapter {
             message: { role: 'assistant', content: result.text, toolCalls },
             toolCalls,
             finishReason: result.finishReason,
-            usage: {
-              input: result.usage?.inputTokens ?? 0,
-              output: result.usage?.outputTokens ?? result.text.length,
-            },
+            usage: reportedUsage(result.usage, result.finalStep.response.modelId),
           }
         }),
       ),

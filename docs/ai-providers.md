@@ -33,6 +33,8 @@ const looms = createLooms({
 
 Streaming tokens land on the run so a chat UI can render them as they arrive.
 
+An agent's `settings: { temperature, maxTokens }` are sent with each of its turns. `maxTokens` is the output limit of one reply, so leave room for the longest tool call the agent makes; see [Replies cut off at the output limit](#replies-cut-off-at-the-output-limit). A setting the agent leaves out is the provider's default.
+
 ## Attachments
 
 A message can carry files: images, recordings, documents. Store the bytes wherever suits the application (R2, S3, a database) and send a reference with the message. The run log holds only the reference.
@@ -139,7 +141,7 @@ const clerk = defineAgent({ name: 'clerk', instructions, resolveTools: (ctx) => 
 
 Product-specific gates such as credit checks belong in **effect admission** (covers local and worker paths). Use `onAdmit(callLlmEffect, …)` with `failEffect({ error, nonRetryable: true })` before the attempt runs; see [Modules](./modules.md#effect-middleware).
 
-Every model call that reports usage records `agent.turn.usage`. Fold that event, or use the built-in `tokenUsage` projection, for durable billing.
+Every model call that reports usage records `agent.turn.usage`. `vercelLlm` reports the provider's own counts: input and output tokens, cache reads and writes and reasoning tokens where the provider gives them, and the model that served the call. Fold that event, or use the built-in `tokenUsage` projection, for durable billing.
 
 ### Team member depth
 
