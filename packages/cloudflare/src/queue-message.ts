@@ -26,6 +26,7 @@ const QueueEffectMessageSchema = Schema.Struct({
   tag: Schema.optional(Schema.String),
   trace: Schema.optional(TraceContextSchema),
   spanId: Schema.optional(Schema.String),
+  sentAt: Schema.optional(Schema.Finite),
   deadlines: Schema.optional(
     Schema.Struct({
       scheduleToStartAt: Schema.optional(Schema.Finite),
@@ -61,6 +62,11 @@ export interface QueueEffectMessage {
   readonly trace?: TraceContext
   /** The attempt's own span id, a child of the run's span. Present with `trace`. */
   readonly spanId?: string
+  /**
+   * When the host sent the message, in epoch milliseconds. Its gap to the consumer's start is the
+   * time the attempt waited in the queue. Absent on messages from hosts older than 0.40.0.
+   */
+  readonly sentAt?: number
   readonly deadlines?: EffectWorkerDeadlines
 }
 

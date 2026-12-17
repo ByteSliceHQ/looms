@@ -103,6 +103,7 @@ describe('foldRun', () => {
       launchedBy: null,
       correlationId: null,
       trace: null,
+      startedAt: events[0]?.ts,
     })
 
     expect(state.threads[threadId]?.status).toBe('running')

@@ -159,6 +159,7 @@ function applyProtocol(state: RunState, event: EventEnvelope, registry: FoldRegi
               correlationId: event.correlationId ?? null,
               attributes: readAttributes(payload.attributes),
               trace: readStoredTrace(payload.trace),
+              startedAt: event.ts,
             }
           : null
 
