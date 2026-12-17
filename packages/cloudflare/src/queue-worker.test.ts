@@ -270,6 +270,7 @@ describe('Cloudflare Queues effect transport', () => {
 
       expect(message.tag).toBe('exec')
       expect(message.spanId).toBe(span?.spanId)
+      expect(message.sentAt).toBeGreaterThan(0)
       expect(span?.traceId).toBe('4bf92f3577b34da6a3ce929d0e0e4736')
       expect(span?.parentSpanId).toBe('00f067aa0ba902b7')
       expect(span?.sampled).toBe(true)
