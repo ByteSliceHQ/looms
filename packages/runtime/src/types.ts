@@ -167,8 +167,15 @@ export interface EffectWorkerTask {
   readonly attributes?: RunAttributes
   /** Progress from the previous attempt's last heartbeat, when it reported any. */
   readonly details?: JsonValue
-  /** The run's W3C trace context, for parenting the worker's spans. */
+  /** The invoke tag when the effect has one. Workflows tag each node run with it. */
+  readonly tag?: string
+  /**
+   * The run's W3C trace context: its parent is the run's span. Present when the run has one.
+   * Open the attempt under it with `effectAttempt({ ...task, trace: task.trace, spanId })`.
+   */
   readonly trace?: TraceContext
+  /** The attempt's own span id, a child of the run's span. Present with `trace`. */
+  readonly spanId?: string
   /** The attempt's deadlines from the effect's retry policy, when it sets any. */
   readonly deadlines?: EffectWorkerDeadlines
   /**

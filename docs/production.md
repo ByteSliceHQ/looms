@@ -286,18 +286,37 @@ pass `trace: { traceparent, tracestate }` to `start` or `startRun`, and
 512 characters. It is not part of the start identity, so a retry from another
 trace returns the same run.
 
-The run's trace context is passed unchanged to every effect handler as
-`ctx.trace`, to every worker dispatch as `task.trace`, and to every run an
-effect launches, including workflow child runs. A launch can set its own
-`trace`, for example to parent the child under a span the handler started.
-Forks keep the source's context. Looms creates no spans itself. The object's
-keys are the W3C header names, so with OpenTelemetry,
-`propagation.extract(context.active(), ctx.trace ?? {})` gives the parent
-context for a handler's span.
+Every effect attempt has a span of its own in the run's trace: a child of the
+run's span (the parent the run's `traceparent` names) and the parent of
+whatever the handler does. Its id is derived from the trace, run, effect and
+attempt, so a redelivered attempt keeps it and a retry gets a new one.
+
+- A local handler gets `ctx.trace`, the run's context with the attempt's span as
+  its parent, and `ctx.attempt`: `runId`, `effectId`, `attempt`, the effect
+  `type`, its invoke `tag` (workflows tag each node run), and `span` with
+  `traceId`, `spanId`, `parentSpanId`, `sampled`, the handler `context` and the
+  `run` context. `span` and `ctx.trace` are null when the run has no trace
+  context.
+- A worker dispatch carries the run's context as `task.trace` and the attempt's
+  span id as `task.spanId`, with `task.tag`. Cloudflare Queue messages carry the
+  same fields, and the queue consumer gives its handlers the same `ctx.trace`
+  and `ctx.attempt`. Another worker builds them with
+  `effectAttempt({ ...task, trace: task.trace, spanId: task.spanId })`.
+- A run an effect launches, including a workflow child run, starts under the
+  launching attempt's span. A launch can set its own `trace`, for example to
+  parent the child under a span the handler started. Forks keep the source's
+  context.
+
+Looms creates and exports no spans. A host that wants the attempt in its trace
+records a span with `ctx.attempt.span.spanId` under its `parentSpanId`, tagged
+with `effectAttemptAttributes(ctx.attempt)`; otherwise the handler's spans name
+a parent that is never exported. The trace objects' keys are the W3C header
+names, so with OpenTelemetry `propagation.extract(context.active(), ctx.trace ?? {})`
+gives the parent context for a handler's span.
 
 ## Worker effect protocol
 
-1. The runtime dispatches `{ runId, effectId, attempt, type, input, details?, trace?, deadlines? }`.
+1. The runtime dispatches `{ runId, effectId, attempt, type, input, tag?, details?, trace?, spanId?, deadlines? }`.
    `details` is the progress carried by the previous attempt's last heartbeat.
    `deadlines` holds the schedule-to-start time and the start-to-close and
    heartbeat timeouts from the effect's retry policy.

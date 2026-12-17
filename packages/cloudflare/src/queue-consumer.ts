@@ -1,6 +1,7 @@
 import { Data, Effect } from 'effect'
 
 import {
+  effectAttempt,
   resolveJson,
   validateInput,
   type BlobStore,
@@ -223,6 +224,16 @@ function runAttempt(
     Effect.flatMap((input) =>
       loadSecrets().pipe(
         Effect.flatMap((secrets) => {
+          const effect = effectAttempt({
+            runId: task.runId,
+            effectId: task.effectId,
+            attempt: task.attempt,
+            type: task.type,
+            tag: task.tag,
+            trace: task.trace,
+            spanId: task.spanId,
+          })
+
           const ctx: WorkerEffectContext = {
             placement: 'worker',
             effectId: task.effectId,
@@ -232,7 +243,8 @@ function runAttempt(
             signal: controller.signal,
             attributes: task.attributes ?? {},
             secrets,
-            trace: task.trace ?? null,
+            trace: effect.span?.context ?? null,
+            attempt: effect,
             ids: resolveIds(options.ids),
             heartbeat: (details) =>
               Effect.runPromise(

@@ -71,6 +71,7 @@ function context(item: OutstandingEffect): LocalEffectContext {
     attributes: {},
     secrets: {},
     trace: null,
+    attempt: { runId, effectId: item.effectId, attempt: 1, type: item.effect.type, span: null },
     ids: typeIds,
     heartbeat: () => Promise.resolve(),
     emit: () => Promise.resolve(),
