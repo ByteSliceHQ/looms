@@ -423,6 +423,23 @@ export const agentThread = agentModule.thread({
 
           const pendingEmits = state.pendingEmits.filter((item) => item.id !== `res_${toolCallId}`)
 
+          // A result for a call already answered: an interruption or a stop closed it, and the
+          // model was told so. It comes too late to be read, and wakes nothing.
+          const answered = state.lines.some(
+            (line) => line.role === 'tool' && line.toolCallId === toolCallId,
+          )
+
+          if (answered) {
+            return {
+              ...state,
+              pendingToolCalls,
+              executingToolCalls,
+              pendingSpawns,
+              pendingEffects,
+              pendingEmits,
+            }
+          }
+
           const content =
             Predicate.isString(error) && error.length > 0 ? error : JSON.stringify(result ?? null)
 
