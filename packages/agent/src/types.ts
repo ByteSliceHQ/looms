@@ -49,6 +49,8 @@ export const MessageSchema = Schema.Struct({
   toolCallId: Schema.optional(Schema.String),
   name: Schema.optional(Schema.String),
   toolCalls: Schema.optional(Schema.mutable(Schema.Array(ToolCallSchema))),
+  /** The id of the message a steer added this line for, so the steer can be withdrawn. */
+  messageId: Schema.optional(Schema.String),
 })
 export type Message = Schema.Schema.Type<typeof MessageSchema>
 
@@ -240,6 +242,7 @@ export const AgentStateSchema = Schema.Struct({
   midCallMessages: Schema.optional(Schema.mutable(Schema.Array(MessageSchema))),
   turnsBeforeMessage: Schema.optional(Schema.Finite),
   cutOff: Schema.optional(CutOffRepliesSchema),
+  queuedSteers: Schema.optional(Schema.mutable(Schema.Array(Schema.String))),
 })
 
 export interface AgentState {
@@ -301,6 +304,12 @@ export interface AgentState {
    * reply calls a tool or the exchange ends. Optional for older snapshots.
    */
   cutOff?: CutOffReplies
+  /**
+   * Ids of the steers in `lines` that no model call has been asked to read yet, oldest first. They
+   * can still be withdrawn; `agent.steer.sent` names them once a call is asked for. Optional so
+   * snapshots taken before steers could be withdrawn still fold.
+   */
+  queuedSteers?: string[]
 }
 
 export const AgentMessageDeliverySchema = Schema.Literals(['steer', 'followUp', 'nextTurn'])

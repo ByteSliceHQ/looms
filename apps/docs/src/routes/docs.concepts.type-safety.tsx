@@ -243,7 +243,12 @@ invoke(charge, { amount: '40' })`}</CodeBlock>
         </li>
         <li>
           Wire events (SSE / HTTP) decode as generic envelopes. <code>LoomsRegister</code> supplies
-          the application event union to React; trust still depends on the host.
+          the application event union to React; trust still depends on the host. To check it, pass
+          each envelope through <code>decodeEvent(catalogs, event)</code>, which decodes the payload
+          with its catalog entry's schema and returns the typed event, or says the type is{' '}
+          <code>unknown</code> or the payload <code>invalid</code>.{' '}
+          <code>eventDecoder(catalogs)</code> returns a decoder that remembers each envelope, for
+          folds that see the same events again.
         </li>
         <li>
           Scoped <code>m.thread</code> / <code>m.projection</code> / <code>m.effect</code> narrow

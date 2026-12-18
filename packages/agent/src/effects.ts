@@ -576,6 +576,12 @@ function runCallLlm(args: {
 
     const toolCalls = result.toolCalls ?? result.message.toolCalls ?? []
 
+    // Steers the model read while the call ran need no turn of their own.
+    const settled =
+      result.deliveredMessageIds === undefined || result.deliveredMessageIds.length === 0
+        ? { turn }
+        : { turn, deliveredMessageIds: result.deliveredMessageIds }
+
     const shouldStop = definition.stopWhen?.({
       turn: countedTurn,
       maxTurns: definition.maxTurns ?? 20,
@@ -610,7 +616,7 @@ function runCallLlm(args: {
       events.push({ type: 'agent.turn.cut_off', payload: { turn, count, continues }, threadId })
 
       if (continues) {
-        return [...events, { type: 'agent.turn.settled', payload: { turn }, threadId }]
+        return [...events, { type: 'agent.turn.settled', payload: settled, threadId }]
       }
 
       const failedAt = yield* Clock.currentTimeMillis
@@ -672,7 +678,7 @@ function runCallLlm(args: {
 
     events.push({
       type: 'agent.turn.settled',
-      payload: { turn },
+      payload: settled,
       threadId,
     })
 
