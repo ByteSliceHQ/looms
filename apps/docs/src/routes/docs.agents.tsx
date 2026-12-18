@@ -94,6 +94,23 @@ await looms.signal(runId, [userMessage({ id: 'msg-1042', content: 'Where is my o
         reports whether the root agent or inbox has a turn in progress, so a UI knows when to show a
         Stop button.
       </p>
+      <p>
+        With <code>interrupt: false</code> the message waits for the agent's next model call: at
+        once if the agent is idle, after its open tool calls if it is working. Give it a{' '}
+        <code>messageId</code> to take it back while it waits: <code>withdrawSteer</code> removes it
+        and records <code>agent.steer.withdrawn</code>, or records{' '}
+        <code>agent.steer.withdraw_refused</code> once a model call was asked to read it.{' '}
+        <code>agent.steer.sent</code> says when that happens, so a UI can show a message as waiting
+        until then and offer to edit it (withdraw, then steer again). An adapter that passes
+        messages into a model call already running, such as an agent CLI, names the ones it
+        delivered in <code>deliveredMessageIds</code>, and the agent takes no further turn for them.
+      </p>
+      <CodeBlock lang="ts">{`import { steer, withdrawSteer } from '@swirls/looms/agent'
+
+await looms.signal(runId, [
+  steer({ content: 'use the other branch', interrupt: false, messageId }, { threadId }),
+])
+await looms.signal(runId, [withdrawSteer({ messageId }, { threadId })])`}</CodeBlock>
       <CodeBlock lang="ts">{`import { stopAgentTurn } from '@swirls/looms/agent'
 
 await looms.signal(runId, [stopAgentTurn()])`}</CodeBlock>
