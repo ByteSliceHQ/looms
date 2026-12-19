@@ -18,6 +18,11 @@ export const AgentTurnStartedPayloadSchema = Schema.Struct({
 
 export const AgentTurnSettledPayloadSchema = Schema.Struct({
   turn: Schema.Finite,
+  /**
+   * Messages that arrived while the call ran and that the model read before it ended, as an
+   * adapter reported them: the agent does not take another turn for them.
+   */
+  deliveredMessageIds: Schema.optional(Schema.Array(Schema.String)),
 })
 
 export const AgentTurnTextDeltaPayloadSchema = Schema.Struct({
@@ -100,6 +105,31 @@ export const AgentSteeredPayloadSchema = Schema.Struct({
   messageId: Schema.optional(Schema.String),
   message: MessageSchema,
   interrupt: Schema.optional(Schema.Boolean),
+})
+
+/** Steers a model call was asked to read: they can no longer be withdrawn. */
+export const AgentSteerSentPayloadSchema = Schema.Struct({
+  turn: Schema.Finite,
+  messageIds: Schema.Array(Schema.String),
+})
+
+/** Asks an agent to take back a steer it has not sent to its model yet. */
+export const AgentSteerWithdrawRequestedPayloadSchema = Schema.Struct({
+  messageId: Schema.String,
+})
+
+/** A steer was taken back before any model call read it. */
+export const AgentSteerWithdrawnPayloadSchema = Schema.Struct({
+  messageId: Schema.String,
+})
+
+/**
+ * A steer could not be taken back: a model call was already asked to read it (`sent`), or the
+ * agent has no steer with that id (`unknown`).
+ */
+export const AgentSteerWithdrawRefusedPayloadSchema = Schema.Struct({
+  messageId: Schema.String,
+  reason: Schema.Union([Schema.Literal('sent'), Schema.Literal('unknown')]),
 })
 
 export const InboxDeliverySchema = Schema.Union([
@@ -210,6 +240,10 @@ export const agentCatalog = defineEventCatalog('agent', {
   'tool.progress': AgentToolProgressPayloadSchema,
   reply: AgentReplyPayloadSchema,
   steered: AgentSteeredPayloadSchema,
+  'steer.sent': AgentSteerSentPayloadSchema,
+  'steer.withdraw.requested': AgentSteerWithdrawRequestedPayloadSchema,
+  'steer.withdrawn': AgentSteerWithdrawnPayloadSchema,
+  'steer.withdraw_refused': AgentSteerWithdrawRefusedPayloadSchema,
   'turn.stopped': AgentTurnStoppedPayloadSchema,
   'inbox.message.submitted': InboxMessageSubmittedPayloadSchema,
   'inbox.steer.delivered': InboxSteerDeliveredPayloadSchema,

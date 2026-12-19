@@ -21,6 +21,12 @@ const SteerInputSchema = Schema.Struct({
   content: Schema.String,
   attachments: Schema.optional(Schema.Array(AttachmentSchema)),
   interrupt: Schema.optional(Schema.Boolean),
+  /** Names the message, so its reply says it answered it and the steer can be withdrawn. */
+  messageId: Schema.optional(Schema.String),
+})
+
+const WithdrawSteerInputSchema = Schema.Struct({
+  messageId: Schema.String,
 })
 
 const CancelAgentTurnInputSchema = Schema.Struct({
@@ -57,12 +63,29 @@ export const steer = agentModule.signal({
   description:
     'Inject a user message mid-run. Interrupt abandons the current turn; otherwise the message waits for the next turn (which starts immediately if the agent is idle).',
   input: SteerInputSchema,
-  build: ({ content, attachments, interrupt }) =>
-    agentModule.input('steered', {
+  build: ({ content, attachments, interrupt, messageId }) => {
+    const steered = {
       turn: 0,
       interrupt: interrupt ?? true,
       message: userLine(content, attachments),
-    }),
+    }
+
+    return agentModule.input(
+      'steered',
+      messageId === undefined ? steered : { ...steered, messageId },
+    )
+  },
+})
+
+/**
+ * Take back a steer before any model call reads it. The agent answers with `agent.steer.withdrawn`,
+ * or with `agent.steer.withdraw_refused` once a call was asked to read it. To edit a steer,
+ * withdraw it and steer again.
+ */
+export const withdrawSteer = agentModule.signal({
+  description: 'Take back a steer the agent has not sent to its model yet.',
+  input: WithdrawSteerInputSchema,
+  build: ({ messageId }) => agentModule.input('steer.withdraw.requested', { messageId }),
 })
 
 /**

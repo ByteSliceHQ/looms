@@ -359,6 +359,12 @@ export interface AgentTurnResult<TOutput extends JsonValue = JsonValue> {
   done?: boolean
   output?: TOutput
   usage?: TokenUsage
+  /**
+   * Steers that arrived while this call ran and that the model read before it ended, by message
+   * id: an adapter that passes messages into a running model (an agent CLI, say) names them, and
+   * the agent takes no further turn for them.
+   */
+  deliveredMessageIds?: string[]
 }
 
 export interface AgentDefinition<
