@@ -3,7 +3,7 @@ import { describe, expect, test } from 'bun:test'
 import { Schema } from 'effect'
 
 import { defineEventCatalog, payload } from './catalog'
-import { decodeEvent, eventDecoder } from './decode-event'
+import { decodeEvent, decodeEventInput, eventDecoder } from './decode-event'
 import { createEvent } from './envelope'
 import type { JsonValue } from './types'
 
@@ -58,5 +58,30 @@ describe('eventDecoder', () => {
     expect(decode(placed)).toBe(first)
     expect(decode(event('orders.placed', { id: 1 }))).toBeUndefined()
     expect(decode(event('billing.paid', {}))).toBeUndefined()
+  })
+})
+
+describe('decodeEventInput', () => {
+  test('gives the typed type and payload of an event with no envelope', () => {
+    const decoded = decodeEventInput([orders], {
+      type: 'orders.placed',
+      payload: { id: 'o_1', total: 3 },
+    })
+
+    expect(decoded).toEqual({ type: 'orders.placed', payload: { id: 'o_1', total: 3 } })
+
+    if (decoded?.type === 'orders.placed') {
+      const id: string = decoded.payload.id
+
+      expect(id).toBe('o_1')
+    }
+  })
+
+  test('is undefined for an event no catalog declares, or a payload its schema rejects', () => {
+    expect(decodeEventInput([orders], { type: 'billing.paid', payload: {} })).toBeUndefined()
+
+    expect(
+      decodeEventInput([orders], { type: 'orders.placed', payload: { id: 1 } }),
+    ).toBeUndefined()
   })
 })

@@ -248,7 +248,9 @@ invoke(charge, { amount: '40' })`}</CodeBlock>
           with its catalog entry's schema and returns the typed event, or says the type is{' '}
           <code>unknown</code> or the payload <code>invalid</code>.{' '}
           <code>eventDecoder(catalogs)</code> returns a decoder that remembers each envelope, for
-          folds that see the same events again.
+          folds that see the same events again. An event embedded in another, such as the one{' '}
+          <code>runtime.wait.satisfied</code> carries, has a type and a payload but no envelope:{' '}
+          <code>decodeEventInput(catalogs, event)</code> decodes it the same way.
         </li>
         <li>
           Scoped <code>m.thread</code> / <code>m.projection</code> / <code>m.effect</code> narrow
