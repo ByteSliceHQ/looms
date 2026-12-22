@@ -1,5 +1,20 @@
 # @swirls/looms
 
+## 0.42.0
+
+### Minor Changes
+
+- fe4bf3c: `boundedThinking(llm, { maxChars })` stops a model that thinks in circles. A call that has thought
+  that long without starting to reply is ended, and the model is given its thinking back and asked to
+  answer from what it had already settled. `LlmCompleteArgs` has two new optional fields for it:
+  `onThinkingDelta`, which hears the thinking as it streams, and `thinking: 'off'`, which asks for a
+  reply without thinking first. `vercelLlm` supports both.
+- 825ada0: A model's thinking is kept with its reply and sent back on the next call. `Message` has an optional
+  `reasoning` list, each part with its `text` and the `metadata` its provider sent beside it (a
+  signature, for one). `vercelLlm` fills it in and `toModelMessages` replays it. A custom adapter does
+  the same with `toLoomsReasoning(step.reasoning)`. Before this, a model that thinks between tool
+  calls was never shown its own earlier thinking, so it worked the same things out again each turn.
+
 ## 0.41.0
 
 ### Minor Changes
