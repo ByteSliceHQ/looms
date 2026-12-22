@@ -7,6 +7,7 @@ export {
 } from './vercel-evaluator'
 export {
   resolveAttachments,
+  toLoomsReasoning,
   toLoomsToolCalls,
   toModelMessages,
   type AttachmentData,

@@ -15,6 +15,8 @@ import type {
   AgentTurnResult,
   LlmAdapter,
   LlmToolSpec,
+  Message,
+  ReasoningPart,
   TokenUsage,
   ToolCall,
 } from '@looms/agent'
@@ -22,6 +24,7 @@ import { asJson, type JsonValue } from '@looms/core'
 
 import {
   resolveAttachments,
+  toLoomsReasoning,
   toLoomsToolCalls,
   toModelMessages,
   type AttachmentResolver,
@@ -131,6 +134,20 @@ function reportedUsage(usage: LanguageModelUsage, model: string): TokenUsage | u
   }
 }
 
+/** The assistant message of a reply, with the thinking behind it when the model showed any. */
+function replyMessage(
+  text: string,
+  toolCalls: ToolCall[],
+  reasoning: readonly ReasoningPart[],
+): Message {
+  return {
+    role: 'assistant',
+    content: text,
+    toolCalls,
+    ...(reasoning.length > 0 && { reasoning }),
+  }
+}
+
 export function vercelLlm(options: VercelLlmOptions): LlmAdapter {
   const streamEnabled = options.stream !== false
 
@@ -203,7 +220,7 @@ export function vercelLlm(options: VercelLlmOptions): LlmAdapter {
               const toolCalls = finishedToolCalls(rawToolCalls, finishReason)
 
               return {
-                message: { role: 'assistant', content: text, toolCalls },
+                message: replyMessage(text, toolCalls, toLoomsReasoning(finalStep.reasoning)),
                 toolCalls,
                 finishReason,
                 usage: reportedUsage(usage, finalStep.response.modelId),
@@ -219,7 +236,11 @@ export function vercelLlm(options: VercelLlmOptions): LlmAdapter {
           const toolCalls = finishedToolCalls(result.toolCalls, result.finishReason)
 
           return {
-            message: { role: 'assistant', content: result.text, toolCalls },
+            message: replyMessage(
+              result.text,
+              toolCalls,
+              toLoomsReasoning(result.finalStep.reasoning),
+            ),
             toolCalls,
             finishReason: result.finishReason,
             usage: reportedUsage(result.usage, result.finalStep.response.modelId),

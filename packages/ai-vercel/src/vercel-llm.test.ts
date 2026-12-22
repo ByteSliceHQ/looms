@@ -5,7 +5,7 @@ import { MockLanguageModelV3 } from 'ai/test'
 
 import type { AgentRunContext, LlmCompleteArgs, Message } from '@looms/agent'
 
-import { resolveAttachments, toModelMessages } from './messages'
+import { resolveAttachments, toLoomsReasoning, toModelMessages } from './messages'
 import { vercelLlm } from './vercel-llm'
 
 const run: AgentRunContext = {
@@ -200,6 +200,88 @@ test('tells the resolver which run the files are read for', async () => {
   )
 
   expect(seen).toEqual(['acme/a1'])
+})
+
+const thinkingArgs = (messages: Message[]): LlmCompleteArgs => ({
+  run,
+  agent: { name: 'helper', version: '1' },
+  turn: 1,
+  input: null,
+  instructions: 'Fix it.',
+  messages,
+  tools: [],
+  toolSpecs: [{ name: 'read', description: 'Read', inputJsonSchema: { type: 'object' } }],
+})
+
+describe("the model's own thinking", () => {
+  const signed = { anthropic: { signature: 'sig_1' } }
+
+  const thinker = () =>
+    new MockLanguageModelV3({
+      doGenerate: async () => ({
+        finishReason: finishReason('tool-calls'),
+        usage: modelUsage(10, 5),
+        content: [
+          { type: 'reasoning', text: 'The total is off by one.', providerMetadata: signed },
+          { type: 'tool-call', toolCallId: 'c1', toolName: 'read', input: '{}' },
+        ],
+        warnings: [],
+      }),
+      doStream: async () => ({
+        stream: simulateReadableStream({
+          chunks: [
+            { type: 'stream-start' as const, warnings: [] },
+            { type: 'reasoning-start' as const, id: 'r' },
+            { type: 'reasoning-delta' as const, id: 'r', delta: 'The total is ' },
+            { type: 'reasoning-delta' as const, id: 'r', delta: 'off by one.' },
+            { type: 'reasoning-end' as const, id: 'r', providerMetadata: signed },
+            { type: 'tool-call' as const, toolCallId: 'c1', toolName: 'read', input: '{}' },
+            {
+              type: 'finish' as const,
+              finishReason: finishReason('tool-calls'),
+              usage: modelUsage(10, 5),
+            },
+          ],
+        }),
+      }),
+    })
+
+  const ask = { role: 'user' as const, content: 'Fix the total.' }
+
+  for (const stream of [true, false]) {
+    test(`is kept with the reply and sent back on the next call (stream: ${stream})`, async () => {
+      const model = thinker()
+      const llm = vercelLlm({ model, stream })
+      const first = await llm.complete({ ...thinkingArgs([ask]), onTextDelta: () => {} })
+
+      expect(first.message.reasoning).toEqual([
+        { text: 'The total is off by one.', metadata: signed },
+      ])
+
+      await llm.complete(
+        thinkingArgs([
+          ask,
+          first.message,
+          { role: 'tool', content: '"ok"', toolCallId: 'c1', name: 'read' },
+        ]),
+      )
+
+      const sent = model.doGenerateCalls.at(-1)?.prompt.find((line) => line.role === 'assistant')
+
+      expect(sent?.content).toMatchObject([
+        { type: 'reasoning', text: 'The total is off by one.', providerOptions: signed },
+        { type: 'tool-call', toolCallId: 'c1' },
+      ])
+    })
+  }
+
+  test('is left off a reply that had none', () => {
+    expect(toModelMessages([{ role: 'assistant', content: 'Done.' }])).toEqual([
+      { role: 'assistant', content: 'Done.' },
+    ])
+
+    expect(toLoomsReasoning([{ type: 'reasoning', text: '' }])).toEqual([])
+  })
 })
 
 describe('vercelLlm', () => {
