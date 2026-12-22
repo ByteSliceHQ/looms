@@ -91,9 +91,10 @@ export function readCompactionSummary(answer: string): string | undefined {
 /**
  * How a conversation splits for compaction. `head` is kept as it is: the first message (the task)
  * and, when it is older than the recent window, the latest request, which is what the agent is
- * answering. A user message marked as a `report` is not a request. `dropped` is summarized. `tail` is the recent window, kept as it is; it never
- * starts on a tool result, so every kept result follows the assistant message that asked for it.
- * Undefined when too little would be dropped to be worth a summary.
+ * answering. A user message marked as a `report` is not a request. `dropped` is summarized. `tail`
+ * is the recent window, kept as it is; it never starts on a tool result, so every kept result
+ * follows the assistant message that asked for it. Undefined when too little would be dropped to
+ * be worth a summary.
  */
 export interface CompactionPlan {
   readonly head: readonly Message[]
