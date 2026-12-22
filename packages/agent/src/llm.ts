@@ -9,7 +9,7 @@ import type {
   AgentTurnResult,
   ToolLike,
 } from './definitions'
-import type { Message, ToolCall } from './types'
+import type { Message, ReasoningPart, ToolCall } from './types'
 
 export interface LlmToolSpec {
   readonly name: string
@@ -43,6 +43,13 @@ export interface LlmCompleteArgs {
   /** The run this call is made for, so an adapter can scope what it reads to the run's tenant. */
   run: AgentRunContext
   onTextDelta?: (delta: string) => void | Promise<void>
+  /**
+   * Called with the model's thinking as it streams, by adapters whose provider shows it.
+   * `metadata` is what a `ReasoningPart` needs beside its text for this adapter to send it back.
+   */
+  onThinkingDelta?: (delta: string, metadata?: ReasoningPart['metadata']) => void | Promise<void>
+  /** `off` asks for a reply without thinking first. An adapter that cannot ask for that ignores it. */
+  thinking?: 'off'
   signal?: AbortSignal
 }
 

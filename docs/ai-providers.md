@@ -79,6 +79,20 @@ A reasoning model's thinking is kept with the reply it came before, as `message.
 
 A custom adapter built on the AI SDK returns `reasoning: toLoomsReasoning(result.finalStep.reasoning)` on its assistant message, and `toModelMessages` replays it.
 
+### When a model thinks in circles
+
+Some reasoning models go over the same ground for minutes without replying, most often when asked to judge work that has nothing wrong with it. `boundedThinking` stops them:
+
+```ts
+import { boundedThinking } from '@swirls/looms/agent'
+
+const llm = boundedThinking(vercelLlm({ model }), { maxChars: 16_000 })
+```
+
+A call that thinks for more than `maxChars` characters before it starts to reply is stopped. The model is given its thinking back and asked to answer from what it had already settled, with thinking turned off where the provider allows it. This happens inside the same turn. The stopped call's output tokens are counted by the length of its thinking, because providers do not report usage for a call that was stopped; its input tokens are not counted.
+
+A custom adapter takes part by calling `onThinkingDelta` as thinking streams, ending its request when `signal` aborts, and honoring `thinking: 'off'` if it can.
+
 ## Conversational agents and stopping
 
 ```ts
