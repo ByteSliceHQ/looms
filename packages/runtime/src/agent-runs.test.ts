@@ -629,11 +629,14 @@ function envelope(seq: number, type: string, payload: JsonValue, ephemeral = fal
   }
 }
 
+const STRAY_CALL = '<|calls|><|invoke name="bash"|>cat apps/status/fns.ts</|invoke|></|calls|>'
+
 /**
  * A model that answers `re: <latest user line>`, reports 30 input tokens per message it was
- * sent, and writes `summary of <n> messages` when asked to summarize.
+ * sent, and writes `summary of <n> messages` when asked to summarize. The first `strays` times it
+ * is asked, it makes the conversation's next tool call instead, written out as text.
  */
-function sizing(options: { readonly refuseAt?: number } = {}) {
+function sizing(options: { readonly refuseAt?: number; readonly strays?: number } = {}) {
   const calls: LlmCompleteArgs[] = []
   const summaries: LlmCompleteArgs[] = []
 
@@ -641,11 +644,18 @@ function sizing(options: { readonly refuseAt?: number } = {}) {
     complete: async (args) => {
       if (args.instructions === COMPACTION_SUMMARY_INSTRUCTIONS) {
         summaries.push(args)
-        const transcript = args.messages.at(-1)?.content ?? ''
+
+        if (summaries.length <= (options.strays ?? 0)) {
+          return { message: { role: 'assistant', content: STRAY_CALL } }
+        }
+
+        const request = args.messages.at(-1)?.content ?? ''
+        const transcript = request.slice(0, request.indexOf('</transcript>')).trim()
+
         return {
           message: {
             role: 'assistant',
-            content: `summary of ${transcript.split('\n\n').length} messages`,
+            content: `<summary>summary of ${transcript.split('\n\n').length} messages</summary>`,
           },
         }
       }
@@ -706,7 +716,10 @@ describe('agent compaction', () => {
     // The summarizing call has no tools and reads the dropped messages as a transcript.
     expect(model.summaries).toHaveLength(1)
     expect(model.summaries[0]?.tools).toEqual([])
-    expect(model.summaries[0]?.messages.at(-1)?.content).toBe('Assistant: re: hello\n\nUser: q1')
+
+    expect(model.summaries[0]?.messages.at(-1)?.content).toStartWith(
+      '<transcript>\nAssistant: re: hello\n\nUser: q1\n</transcript>\n\n',
+    )
 
     // The call after compaction sees the task, the summary and the recent messages.
     expect(model.calls.at(-1)?.messages.slice(1, 3)).toEqual([
@@ -720,6 +733,39 @@ describe('agent compaction', () => {
     await chatter(looms, runId, 1)
     expect(of(await looms.getEvents(runId), 'agent.context.compacted')).toHaveLength(1)
 
+    await looms.stop()
+  })
+
+  test.each([
+    { strays: 1, asked: 2, kept: 'summary of 2 messages' },
+    {
+      strays: 2,
+      asked: 2,
+      kept: '2 earlier messages were left out to fit the context window.\n\nUser: q1',
+    },
+  ])('a tool call in place of a summary is never kept ($strays times)', async (expected) => {
+    const chat = defineAgent({
+      name: 'stray-summary',
+      instructions: 'x',
+      conversational: true,
+      compactAt: { inputTokens: 200 },
+    })
+
+    const model = sizing({ strays: expected.strays })
+    const looms = createLooms({ modules: [agent({ definitions: [chat], llm: model.llm })] })
+    const { runId } = await looms.start(chat, 'hello')
+
+    await chatter(looms, runId, 4)
+
+    const events = await looms.getEvents(runId)
+
+    expect(model.summaries).toHaveLength(expected.asked)
+
+    expect(of(events, 'agent.context.compacted').map(payloadOf)).toEqual([
+      expect.objectContaining({ summary: expected.kept }),
+    ])
+
+    expect(payloadOf(of(events, 'agent.reply').at(-1))).toMatchObject({ text: 're: q4' })
     await looms.stop()
   })
 

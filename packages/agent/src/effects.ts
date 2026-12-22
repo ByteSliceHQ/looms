@@ -12,11 +12,12 @@ import {
 import {
   buildStructuredOutputInstructions,
   COMPACTION_SUMMARY_INSTRUCTIONS,
-  compactionTranscript,
+  compactionRequest,
   defaultAgentCompactor,
   defineTool,
   isContextOverflowError,
   normalizeTools,
+  readCompactionSummary,
   STRUCTURED_OUTPUT_TOOL_NAME,
   TEAM_MEMBER_MAX_DEPTH,
   type AgentDefinition,
@@ -477,11 +478,10 @@ function runCallLlm(args: {
 
     const services = yield* Effect.context()
 
-    /** The agent's own model, asked with no tools to summarize what compaction leaves out. */
-    const summarize = (dropped: readonly Message[]): Promise<string> =>
-      Effect.runPromiseWith(services)(
-        llm
-          .complete({
+    const askSummary = (dropped: readonly Message[], again: boolean) =>
+      retryingCall(
+        () =>
+          llm.complete({
             model: definition.model,
             provider: definition.provider,
             agent: { name: definition.name, version: definition.version },
@@ -490,14 +490,36 @@ function runCallLlm(args: {
             instructions: COMPACTION_SUMMARY_INSTRUCTIONS,
             messages: [
               { role: 'system', content: COMPACTION_SUMMARY_INSTRUCTIONS },
-              { role: 'user', content: compactionTranscript(dropped) },
+              { role: 'user', content: compactionRequest(dropped, again) },
             ],
             tools: [],
             toolSpecs: [],
             run: args.run,
             signal,
-          })
-          .pipe(Effect.map((result) => result.message.content)),
+          }),
+        retry,
+        signal,
+        () => Promise.resolve(),
+      ).pipe(Effect.map((result) => readCompactionSummary(result.message.content)))
+
+    /**
+     * The agent's own model, asked with no tools to summarize what compaction leaves out. A model
+     * may carry the conversation on instead, and that must not stand in for what was said.
+     */
+    const summarize = (dropped: readonly Message[]): Promise<string> =>
+      Effect.runPromiseWith(services)(
+        Effect.gen(function* () {
+          const summary = (yield* askSummary(dropped, false)) ?? (yield* askSummary(dropped, true))
+
+          if (summary === undefined) {
+            return yield* new AgentExecutionError(
+              'context compaction',
+              'the model answered without a summary',
+            )
+          }
+
+          return summary
+        }),
       )
 
     /**

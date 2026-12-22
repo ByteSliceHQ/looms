@@ -5,6 +5,7 @@ import { createEvent } from '@looms/core'
 import {
   compactionTranscript,
   defaultAgentCompactor,
+  readCompactionSummary,
   isContextOverflowError,
   STRUCTURED_OUTPUT_TOOL_NAME,
 } from './definitions'
@@ -215,9 +216,44 @@ describe('agent parity', () => {
       expect(compacted.messages.slice(3)).toEqual(messages.slice(5))
     })
 
-    test('says what was left out when the model cannot summarize', async () => {
+    test("keeps the latest request when another agent's report came after it", async () => {
+      const messages: Message[] = [
+        { role: 'user', content: 'build a prototype' },
+        { role: 'assistant', content: 'built' },
+        { role: 'user', content: 'now build it for real' },
+        ...toolExchange('a', 'one'),
+        { role: 'user', content: 'the review found nothing', report: true },
+        ...toolExchange('b', 'two'),
+        ...toolExchange('c', 'three'),
+        ...toolExchange('d', 'four'),
+      ]
+
+      const model = summarizing('Built and reviewed.')
+
+      const compacted = await defaultAgentCompactor({
+        threadId: 'thr_1',
+        turn: 6,
+        messages,
+        reason: 'threshold',
+        summarize: model.summarize,
+      })
+
+      expect(compacted.messages.slice(0, 2)).toEqual([
+        { role: 'user', content: 'build a prototype' },
+        { role: 'user', content: 'now build it for real' },
+      ])
+
+      expect(compactionTranscript(model.asked[0] ?? [])).toContain(
+        'Report: the review found nothing',
+      )
+    })
+
+    test('keeps what was asked and the earlier summary when the model cannot summarize', async () => {
       const messages: Message[] = [
         { role: 'user', content: 'task' },
+        { role: 'system', content: 'Summary of the conversation so far:\nBooking page is done.' },
+        { role: 'user', content: 'use the blue logo' },
+        { role: 'user', content: 'and launch it' },
         ...toolExchange('a', 'one'),
         ...toolExchange('b', 'two'),
         ...toolExchange('c', 'three'),
@@ -232,10 +268,12 @@ describe('agent parity', () => {
         summarize: () => Promise.reject(new Error('model unreachable')),
       })
 
-      expect(compacted.messages[1]).toEqual({
+      expect(compacted.messages[1]).toEqual({ role: 'user', content: 'and launch it' })
+
+      expect(compacted.messages[2]).toEqual({
         role: 'system',
         content:
-          'Summary of the conversation so far:\n2 earlier messages were left out to fit the context window.',
+          'Summary of the conversation so far:\n4 earlier messages were left out to fit the context window.\n\nEarlier summary: Summary of the conversation so far:\nBooking page is done.\n\nUser: use the blue logo',
       })
     })
 
@@ -262,14 +300,31 @@ describe('agent parity', () => {
 
     test('the transcript the model reads names tools and clips long messages', () => {
       const transcript = compactionTranscript([
-        { role: 'system', content: 'Earlier things happened.' },
+        { role: 'system', content: `Earlier things happened. ${'y'.repeat(9_000)}` },
         ...toolExchange('a', 'x'.repeat(3_000)),
       ])
+
+      // An earlier summary is all that is left of what it covers, so it is not cut like a result.
+      expect(transcript).toContain('y'.repeat(9_000))
 
       expect(transcript).toContain('Earlier summary: Earlier things happened.')
       expect(transcript).toContain('Assistant:  [called lookup({"id":"a"})]')
       expect(transcript).toContain(`Result of lookup: ${'x'.repeat(2_000)} […]`)
       expect(transcript).not.toContain('x'.repeat(2_001))
+    })
+
+    test('reads a summary only from an answer that holds one', () => {
+      expect(readCompactionSummary('Sure.\n<summary>\nAsked to launch.\n</summary>')).toBe(
+        'Asked to launch.',
+      )
+
+      expect(readCompactionSummary('<summary>Cut off at the lim')).toBe('Cut off at the lim')
+      expect(readCompactionSummary('<summary> </summary>')).toBeUndefined()
+      expect(readCompactionSummary('')).toBeUndefined()
+
+      expect(
+        readCompactionSummary('<|calls|><|invoke name="bash"|>cat apps/fns.ts</|invoke|>'),
+      ).toBeUndefined()
     })
   })
 

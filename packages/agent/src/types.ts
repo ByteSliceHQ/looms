@@ -66,6 +66,11 @@ export const MessageSchema = Schema.Struct({
   toolCallId: Schema.optional(Schema.String),
   name: Schema.optional(Schema.String),
   toolCalls: Schema.optional(Schema.mutable(Schema.Array(ToolCallSchema))),
+  /**
+   * Set on a user line that tells the agent something instead of asking for it, such as another
+   * agent's report. Compaction keeps the latest request, and a report is not one.
+   */
+  report: Schema.optional(Schema.Boolean),
   /** The id of the message a steer added this line for, so the steer can be withdrawn. */
   messageId: Schema.optional(Schema.String),
 })
