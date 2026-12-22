@@ -17,7 +17,8 @@ import {
   runAttributeIssues,
   unavailableRunLauncher,
   planFork,
-  project,
+  projectStream,
+  readEventStream,
   readTraceContext,
   replayTo,
   summarizeRun,
@@ -570,8 +571,8 @@ export function createRuntime<const TModules extends readonly AnyRuntimeModule[]
 
     project: (runId, definition) =>
       Effect.gen(function* () {
-        const events = yield* runtime.getEvents(runId)
-        return project(definition, events)
+        const store = yield* EventStoreTag
+        return yield* projectStream(definition, readEventStream(store, runId))
       }),
 
     replayTo: (runId, seq) =>

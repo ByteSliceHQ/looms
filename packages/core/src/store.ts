@@ -296,9 +296,35 @@ export interface EventStore {
   readonly runSecrets?: RunSecretStore
 }
 
+/** Events held at a time while reading a run's log from end to end. */
+export const EVENT_PAGE_SIZE = 64
+
+/**
+ * A run's events in sequence order, read a page at a time. A long run's log can be larger than
+ * the memory of the process reading it, so a reader that only folds events should hold no more
+ * than a page of them.
+ */
+export function pagedEvents(
+  read: EventStore['read'],
+  runId: string,
+  options?: { fromSeq?: number; limit?: number },
+): Stream.Stream<EventEnvelope, EventStoreError> {
+  const limit = Math.min(EVENT_PAGE_SIZE, options?.limit ?? EVENT_PAGE_SIZE)
+
+  return paginatePages({ initialCursor: options?.fromSeq ?? 1, limit: options?.limit }, (fromSeq) =>
+    read(runId, { fromSeq, limit }).pipe(
+      Effect.map((records) => {
+        const last = records.at(-1)
+
+        return { records, nextCursor: last === undefined ? null : last.seq + 1 }
+      }),
+    ),
+  )
+}
+
 /**
  * Utility to read an EventStore as a Stream.Stream, using `store.readStream` if implemented
- * or falling back to `Stream.fromIterableEffect(store.read(...))`.
+ * or falling back to reading a page at a time.
  */
 export function readEventStream(
   store: EventStore,
@@ -309,7 +335,7 @@ export function readEventStream(
     return store.readStream(runId, options)
   }
 
-  return Stream.fromIterableEffect(store.read(runId, options))
+  return pagedEvents(store.read, runId, options)
 }
 
 export class EventStoreTag extends Context.Service<EventStoreTag, EventStore>()(

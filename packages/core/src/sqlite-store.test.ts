@@ -7,7 +7,7 @@ import { bunSqliteEventStore, bunSqliteExec } from './bun-sqlite'
 import { createEvent } from './envelope'
 import { snapshotStoreOf } from './snapshot-store'
 import { sqliteEventStore } from './sqlite-store'
-import { EventStoreFencedError, readEventStream } from './store'
+import { EVENT_PAGE_SIZE, EventStoreFencedError, readEventStream } from './store'
 
 describe('sqlite EventStore', () => {
   test('appends and reads by runId', async () => {
@@ -58,6 +58,58 @@ describe('sqlite EventStore', () => {
     const events = await Effect.runPromise(Stream.runCollect(stream))
     expect(events).toHaveLength(1)
     expect(events[0]?.seq).toBe(2)
+  })
+
+  test('reads a long log a page at a time, and a subscriber then hears what follows', async () => {
+    const inner = bunSqliteExec(new Database(':memory:'))
+    let largest = 0
+
+    const store = sqliteEventStore({
+      exec: {
+        ...inner,
+        rows: (sql, params) => {
+          const rows = inner.rows(sql, params)
+
+          largest = Math.max(largest, rows.length)
+          return rows
+        },
+      },
+    })
+
+    const runId = 'run_long'
+    const count = EVENT_PAGE_SIZE * 3 + 5
+
+    const note = () =>
+      createEvent(runId, { type: 'a', payload: {}, threadId: null, origin: { type: 'system' } })
+
+    await Effect.runPromise(store.append(runId, Array.from({ length: count }, note)))
+
+    const read = await Effect.runPromise(Stream.runCollect(readEventStream(store, runId)))
+    const some = readEventStream(store, runId, { fromSeq: 60, limit: 70 })
+    const window = await Effect.runPromise(Stream.runCollect(some))
+
+    expect(read.map((event) => event.seq)).toEqual(Array.from({ length: count }, (_, i) => i + 1))
+    expect(window.map((event) => event.seq)).toEqual(Array.from({ length: 70 }, (_, i) => i + 60))
+
+    const heard: number[] = []
+
+    // Appended while the subscriber is still reading the history, and again once it has caught up.
+    await Effect.runPromise(
+      store.subscribe(runId).pipe(
+        Stream.tap((event) => {
+          heard.push(event.seq)
+
+          return event.seq === 1 || event.seq === count + 1
+            ? store.append(runId, [note()])
+            : Effect.void
+        }),
+        Stream.take(count + 2),
+        Stream.runDrain,
+      ),
+    )
+
+    expect(heard).toEqual(Array.from({ length: count + 2 }, (_, i) => i + 1))
+    expect(largest).toBe(EVENT_PAGE_SIZE)
   })
 
   test('bounds, trim, and stable tail after trim', async () => {

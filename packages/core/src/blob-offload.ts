@@ -13,7 +13,7 @@ import type { AppendableEvent, EventEnvelope } from './envelope'
 import { DEFAULT_MAX_EVENT_BYTES, utf8JsonBytes } from './limits'
 import { SnapshotStoreError, withSnapshotStore, type SnapshotStore } from './snapshot-store'
 import { RunStateSchema, type RunState } from './state'
-import { EventStoreError, type EventStore } from './store'
+import { EventStoreError, readEventStream, type EventStore } from './store'
 import type { JsonValue } from './types'
 
 const decodeJsonText = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Json))
@@ -170,8 +170,15 @@ function keepDigests(
   runId: string,
 ): Effect.Effect<ReadonlySet<string>, EventStoreError | BlobStoreFailure> {
   return Effect.gen(function* () {
-    const events = yield* store.read(runId)
-    const seeds = digestsOf(events.map((event) => event.payload))
+    const seeds = new Set<string>()
+
+    yield* readEventStream(store, runId).pipe(
+      Stream.runForEach((event) =>
+        Effect.sync(() => {
+          collectBlobDigests(event.payload, seeds)
+        }),
+      ),
+    )
 
     if (snapshots) {
       const latest = yield* snapshots

@@ -2,14 +2,18 @@ import { Effect, Option, Predicate } from 'effect'
 
 import {
   attachmentFromFilter,
+  EVENT_PAGE_SIZE,
   fanoutSubscription,
   openSubscription,
+  pushSubscriptionEvents,
   subscriptionFilter,
   subscriptionFromSeq,
   type AttachedSubscriptionSocket,
   type EventEnvelope,
   type EventStore,
+  type EventStoreError,
   type SubscriptionAttachment,
+  type SubscriptionOpening,
 } from '@looms/core'
 import {
   authResponse,
@@ -125,7 +129,6 @@ export function openRunSocket(options: OpenRunSocketOptions): Effect.Effect<Resp
     const filter = subscriptionFilter(url)
     const attachment = attachmentFromFilter(filter, cursor.fromSeq, null)
     const socket = wrapSocket(pair.server)
-    socket.setAttachment(attachment)
 
     const loaded = yield* loadSubscriptionOpening(
       options.store,
@@ -137,11 +140,20 @@ export function openRunSocket(options: OpenRunSocketOptions): Effect.Effect<Resp
       return Response.json({ error: 'Event log is unavailable' }, { status: 500 })
     }
 
-    const current = socket.attachment() ?? attachment
-    const next = openSubscription(socket, current, loaded.value)
+    const opened = openSubscription(socket, attachment, loaded.value)
 
-    if (next) {
-      socket.setAttachment(next)
+    if (opened && loaded.value.kind === 'open') {
+      const replayed = yield* replayLog(socket, opened, options, loaded.value).pipe(Effect.option)
+
+      if (Option.isNone(replayed)) {
+        return Response.json({ error: 'Event log is unavailable' }, { status: 500 })
+      }
+
+      // Fanout skips a socket with no attachment. Attached before the replay caught up, a live
+      // event would move its cursor past the history still to be sent.
+      if (replayed.value) {
+        socket.setAttachment(replayed.value)
+      }
     }
 
     const protocol = grantSubprotocol(options.request)
@@ -151,6 +163,39 @@ export function openRunSocket(options: OpenRunSocketOptions): Effect.Effect<Resp
       webSocket: pair.client,
       headers: protocol ? { 'sec-websocket-protocol': protocol } : undefined,
     })
+  })
+}
+
+/** Sends the log a page at a time until it has caught up. Undefined once the socket is closed. */
+function replayLog(
+  socket: AttachedSubscriptionSocket,
+  opened: SubscriptionAttachment,
+  options: OpenRunSocketOptions,
+  opening: Extract<SubscriptionOpening, { kind: 'open' }>,
+): Effect.Effect<SubscriptionAttachment | undefined, EventStoreError> {
+  return Effect.gen(function* () {
+    let current: SubscriptionAttachment | undefined = opened
+    let fromSeq = opening.fromSeq
+
+    while (current) {
+      const page = yield* options.store.read(options.runId, { fromSeq, limit: EVENT_PAGE_SIZE })
+      const last = page.at(-1)
+
+      if (last === undefined) {
+        return current
+      }
+
+      // The client has not connected yet, so everything sent here waits for it. That is not a
+      // subscriber falling behind.
+      current = pushSubscriptionEvents(socket, page, current, {
+        head: opening.hello.head,
+        bufferLimitBytes: Number.POSITIVE_INFINITY,
+      })
+
+      fromSeq = last.seq + 1
+    }
+
+    return undefined
   })
 }
 
