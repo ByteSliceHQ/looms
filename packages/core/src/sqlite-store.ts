@@ -20,6 +20,7 @@ import {
   EventStoreConflictError,
   EventStoreError,
   EventStoreFencedError,
+  pagedEvents,
   type AppendResult,
   type EventStore,
 } from './store'
@@ -571,7 +572,7 @@ function createSqliteEventStore(exec: SqliteExec): EventStore {
         catch: (cause) => new EventStoreError(`read failed for ${runId}`, cause),
       }),
 
-    readStream: (runId, options) => Stream.fromIterableEffect(service.read(runId, options)),
+    readStream: (runId, options) => pagedEvents(service.read, runId, options),
 
     tail: (runId) =>
       Effect.try({
@@ -603,50 +604,47 @@ function createSqliteEventStore(exec: SqliteExec): EventStore {
       }),
 
     subscribe: (runId, options) =>
-      Stream.callback<EventEnvelope, EventStoreError>((queue) =>
+      Stream.unwrap(
         Effect.gen(function* () {
           const fromSeq = options?.fromSeq ?? 1
+          const live = yield* Queue.unbounded<EventEnvelope>()
 
-          const existing = exec
-            .rows('SELECT body FROM looms_events WHERE run_id = ? AND seq >= ? ORDER BY seq ASC', [
-              runId,
-              fromSeq,
-            ])
-            .map((row) => parseEvent(decodeEventRow(row).body))
+          // Listening starts in the same step that reads the tail, so every event is either in the
+          // log up to `tail` or heard live after it.
+          const tail = yield* Effect.acquireRelease(
+            Effect.try({
+              try: () => {
+                const current = getStream(runId).tail
 
-          for (const event of existing) {
-            Queue.offerUnsafe(queue, event)
-          }
+                const waiter = (event: EventEnvelope) => {
+                  if (event.seq >= fromSeq && event.seq > current) {
+                    Queue.offerUnsafe(live, event)
+                  }
+                }
 
-          const waiter = (event: EventEnvelope) => {
-            if (event.seq >= fromSeq) {
-              Queue.offerUnsafe(queue, event)
-            }
-          }
+                waiters.set(runId, [...(waiters.get(runId) ?? []), waiter])
 
-          const listeners = waiters.get(runId) ?? []
-          listeners.push(waiter)
-          waiters.set(runId, listeners)
-
-          yield* Effect.addFinalizer(() =>
-            Effect.sync(() => {
-              const current = waiters.get(runId)
-
-              if (!current) {
-                return
-              }
-
-              const idx = current.indexOf(waiter)
-
-              if (idx >= 0) {
-                current.splice(idx, 1)
-              }
-
-              if (current.length === 0) {
-                waiters.delete(runId)
-              }
+                return { seq: current, waiter }
+              },
+              catch: (cause) => new EventStoreError(`subscribe failed for ${runId}`, cause),
             }),
+            ({ waiter }) =>
+              Effect.sync(() => {
+                const left = (waiters.get(runId) ?? []).filter((candidate) => candidate !== waiter)
+
+                if (left.length === 0) {
+                  waiters.delete(runId)
+                } else {
+                  waiters.set(runId, left)
+                }
+              }),
           )
+
+          const history = pagedEvents(service.read, runId, { fromSeq }).pipe(
+            Stream.takeWhile((event) => event.seq <= tail.seq),
+          )
+
+          return Stream.concat(history, Stream.fromQueue(live))
         }),
       ),
 

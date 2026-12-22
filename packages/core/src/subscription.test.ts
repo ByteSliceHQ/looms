@@ -113,11 +113,17 @@ describe('subscription protocol', () => {
       attachmentFromFilter({ threadId: 'thr_a', includeEphemeral: false }, 1, null),
     )
 
-    const next = openSubscription(socket, socket.attachment()!, {
+    const opened = openSubscription(socket, socket.attachment()!, {
       kind: 'open',
       hello: { type: 'hello', head: 1, tail: 3 },
-      events: [envelope(1, 'thr_a'), envelope(2, 'thr_b'), envelope(3, 'thr_a', true)],
+      fromSeq: 1,
     })
+
+    const next = pushSubscriptionEvents(
+      socket,
+      [envelope(1, 'thr_a'), envelope(2, 'thr_b'), envelope(3, 'thr_a', true)],
+      opened!,
+    )
 
     expect(socket.sent.map((line) => JSON.parse(line))).toEqual([
       { type: 'hello', head: 1, tail: 3 },

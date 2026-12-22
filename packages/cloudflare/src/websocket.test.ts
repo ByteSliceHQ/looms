@@ -5,6 +5,7 @@ import { Effect } from 'effect'
 import {
   createEvent,
   emptyRunState,
+  EVENT_PAGE_SIZE,
   makeMemoryEventStore,
   makeMemorySnapshotStore,
   type EventStore,
@@ -132,6 +133,58 @@ describe('hibernating run sockets', () => {
 
     const live = server.sent.map((line) => JSON.parse(line))
     expect(live.at(-1)).toMatchObject({ batch: [expect.objectContaining({ seq: 3 })] })
+  })
+
+  test('replays a long log in pages, with an event appended meanwhile in its place', async () => {
+    const store = await seededStore()
+    const count = EVENT_PAGE_SIZE * 2 + 10
+
+    await Effect.runPromise(
+      store.append(
+        'run_1',
+        Array.from({ length: count - 2 }, () => threadEvent('thr_a')),
+        { expectedTail: 2 },
+      ),
+    )
+
+    const ctx = new FakeState()
+    const server = new FakeSocket()
+    const broadcasting = attachSocketFanout(ctx, store, 'run_1')
+    let appended = false
+
+    const interrupted: EventStore = {
+      ...store,
+      read: (runId, options) =>
+        Effect.gen(function* () {
+          const page = yield* store.read(runId, options)
+
+          if (!appended && page.length === EVENT_PAGE_SIZE) {
+            appended = true
+            yield* Effect.ignore(broadcasting.append(runId, [threadEvent('thr_b')]))
+          }
+
+          return page
+        }),
+    }
+
+    await Effect.runPromise(
+      openRunSocket({
+        runtime,
+        ctx,
+        store: interrupted,
+        request: upgrade('http://looms.test/runs/run_1/events'),
+        runId: 'run_1',
+        createPair: pairFrom(server, new FakeSocket()),
+      }),
+    )
+
+    await Effect.runPromise(broadcasting.append('run_1', [threadEvent('thr_a')]))
+
+    const batches = server.sent.map((line) => JSON.parse(line).batch ?? [])
+    const seqs = batches.flat().map((event: { seq: number }) => event.seq)
+
+    expect(seqs).toEqual(Array.from({ length: count + 2 }, (_, i) => i + 1))
+    expect(Math.max(...batches.map((batch) => batch.length))).toBe(EVENT_PAGE_SIZE)
   })
 
   test('resumes after fromSeq and drops other threads', async () => {

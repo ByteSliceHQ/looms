@@ -2,7 +2,6 @@ import { Effect } from 'effect'
 
 import {
   subscriptionReplay,
-  type EventEnvelope,
   type EventStore,
   type EventStoreError,
   type SubscriptionHello,
@@ -20,7 +19,7 @@ export function readSubscriptionBounds(
   return store.tail(runId).pipe(Effect.map((tail) => ({ head: 1, tail })))
 }
 
-/** Hello plus the retained events, or a resync when `fromSeq` is below the log head. */
+/** Hello and where to replay from, or a resync when `fromSeq` is below the log head. */
 export function loadSubscriptionOpening(
   store: EventStore,
   runId: string,
@@ -34,12 +33,8 @@ export function loadSubscriptionOpening(
       return { kind: 'resync', head: decision.head }
     }
 
-    const events: readonly EventEnvelope[] = yield* store.read(runId, {
-      fromSeq: decision.fromSeq,
-    })
-
     const hello: SubscriptionHello = { type: 'hello', head: bounds.head, tail: bounds.tail }
 
-    return { kind: 'open', hello, events }
+    return { kind: 'open', hello, fromSeq: decision.fromSeq }
   })
 }

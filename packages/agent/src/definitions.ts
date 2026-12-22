@@ -25,7 +25,8 @@ export interface AgentCompactionContext {
   readonly reason: 'overflow' | 'manual' | 'threshold'
   /**
    * Asks the agent's own model to summarize `messages` for the assistant that carries the
-   * conversation on, with no tools. Rejects when the model cannot answer.
+   * conversation on, with no tools. Rejects when the model cannot be reached, or answers twice
+   * with something other than a summary.
    */
   readonly summarize: (messages: readonly Message[]) => Promise<string>
 }
@@ -46,22 +47,54 @@ export interface AgentCompactAt {
 
 const COMPACTION_RECENT_MESSAGES = 6
 
-/** The longest a single message may be in the transcript the summarizing call reads. */
+/** The longest an assistant message or tool result may be in the transcript a summary is made from. */
 const COMPACTION_LINE_LIMIT = 2_000
+
+/**
+ * The same for what people and other agents said, and for an earlier summary. These hold what the
+ * agent was asked for, and an earlier summary is all that is left of it.
+ */
+const COMPACTION_WORDS_LIMIT = 16_000
 
 /** What the summarizing call is told. */
 export const COMPACTION_SUMMARY_INSTRUCTIONS = [
   'You summarize a conversation between a user and an assistant so the assistant can carry it on without the full transcript.',
+  'You are not that assistant: you have no tools, and you never continue its work.',
   'Keep what the user asked for and still wants, decisions made, facts the conversation established (names, ids, numbers, dates), what tools returned that still matters, and what was about to happen next.',
   'Leave out pleasantries and anything settled that no longer matters. Write short plain sentences or bullets, in the third person.',
+  'Put the whole summary between <summary> and </summary>.',
 ].join(' ')
 
 /**
+ * What the summarizing call is asked. The request comes after the transcript: a model whose
+ * prompt ends on an assistant's tool call tends to write the next one.
+ */
+export function compactionRequest(messages: readonly Message[], again = false): string {
+  const request = [
+    'The transcript above has ended. Summarize it between <summary> and </summary>.',
+    ...(again
+      ? ['The last answer had no summary in it. Do not call a tool or continue the conversation.']
+      : []),
+  ].join(' ')
+
+  return `<transcript>\n${compactionTranscript(messages)}\n</transcript>\n\n${request}`
+}
+
+/** The summary in a summarizing call's answer. Undefined when it holds none, as a tool call does. */
+export function readCompactionSummary(answer: string): string | undefined {
+  // An answer cut off at the output limit has no closing tag and is still worth keeping.
+  const summary = /<summary>([\s\S]*?)(?:<\/summary>|$)/.exec(answer)?.[1]?.trim()
+
+  return summary === '' ? undefined : summary
+}
+
+/**
  * How a conversation splits for compaction. `head` is kept as it is: the first message (the task)
- * and, when it is older than the recent window, the latest user message, which is what the agent
- * is answering. `dropped` is summarized. `tail` is the recent window, kept as it is; it never
- * starts on a tool result, so every kept result follows the assistant message that asked for it.
- * Undefined when too little would be dropped to be worth a summary.
+ * and, when it is older than the recent window, the latest request, which is what the agent is
+ * answering. A user message marked as a `report` is not a request. `dropped` is summarized. `tail`
+ * is the recent window, kept as it is; it never starts on a tool result, so every kept result
+ * follows the assistant message that asked for it. Undefined when too little would be dropped to
+ * be worth a summary.
  */
 export interface CompactionPlan {
   readonly head: readonly Message[]
@@ -85,27 +118,55 @@ export function planCompaction(
     return undefined
   }
 
-  const latestUser = messages.findLastIndex((message) => message.role === 'user')
-  const keepsLatestUser = latestUser > 0 && latestUser < start
-  const asked = messages[latestUser]
+  const latestRequest = messages.findLastIndex(
+    (message) => message.role === 'user' && message.report !== true,
+  )
+
+  const keepsLatestRequest = latestRequest > 0 && latestRequest < start
+  const asked = messages[latestRequest]
 
   const dropped = messages
     .slice(1, start)
-    .filter((_message, index) => !keepsLatestUser || index + 1 !== latestUser)
+    .filter((_message, index) => !keepsLatestRequest || index + 1 !== latestRequest)
 
   if (dropped.length < 2) {
     return undefined
   }
 
   return {
-    head: keepsLatestUser && asked !== undefined ? [first, asked] : [first],
+    head: keepsLatestRequest && asked !== undefined ? [first, asked] : [first],
     dropped,
     tail: messages.slice(start),
   }
 }
 
-function clipped(text: string): string {
-  return text.length <= COMPACTION_LINE_LIMIT ? text : `${text.slice(0, COMPACTION_LINE_LIMIT)} […]`
+function clipped(text: string, limit: number = COMPACTION_LINE_LIMIT): string {
+  return text.length <= limit ? text : `${text.slice(0, limit)} […]`
+}
+
+/** What a person or another agent said, or an earlier summary. Undefined for the agent's own work. */
+function saidLine(message: Message): string | undefined {
+  const text = clipped(message.content, COMPACTION_WORDS_LIMIT)
+
+  switch (message.role) {
+    case 'user':
+      return message.report === true ? `Report: ${text}` : `User: ${text}`
+
+    case 'system':
+      // A system line is a summary an earlier compaction wrote.
+      return `Earlier summary: ${text}`
+
+    default:
+      return undefined
+  }
+}
+
+/** Stands in for a summary the model could not write: what was asked and learned, as it was said. */
+function unsummarized(dropped: readonly Message[]): string {
+  return [
+    `${dropped.length} earlier messages were left out to fit the context window.`,
+    ...dropped.flatMap((message) => saidLine(message) ?? []),
+  ].join('\n\n')
 }
 
 /** The messages as a plain transcript for the summarizing call, each clipped to a bounded length. */
@@ -113,9 +174,6 @@ export function compactionTranscript(messages: readonly Message[]): string {
   return messages
     .map((message) => {
       switch (message.role) {
-        case 'user':
-          return `User: ${clipped(message.content)}`
-
         case 'assistant': {
           const calls = (message.toolCalls ?? []).map(
             (call) => `${call.name}(${clipped(JSON.stringify(call.arguments))})`,
@@ -130,8 +188,7 @@ export function compactionTranscript(messages: readonly Message[]): string {
           return `Result of ${message.name ?? 'a tool'}: ${clipped(message.content)}`
 
         default:
-          // A system line is a summary an earlier compaction wrote.
-          return `Earlier summary: ${clipped(message.content)}`
+          return saidLine(message)
       }
     })
     .join('\n\n')
@@ -140,7 +197,7 @@ export function compactionTranscript(messages: readonly Message[]): string {
 /**
  * Keeps the task, the request being answered and the most recent messages as they are, and
  * replaces the rest with a summary the agent's model writes. When the model cannot write one,
- * a note says how much was left out, so the turn still goes ahead.
+ * what people asked and any earlier summary are kept as they were, so the turn still goes ahead.
  */
 export async function defaultAgentCompactor(
   ctx: AgentCompactionContext,
@@ -151,9 +208,7 @@ export async function defaultAgentCompactor(
     return { messages: [...ctx.messages] }
   }
 
-  const summary = await ctx
-    .summarize(plan.dropped)
-    .catch(() => `${plan.dropped.length} earlier messages were left out to fit the context window.`)
+  const summary = await ctx.summarize(plan.dropped).catch(() => unsummarized(plan.dropped))
 
   const summaryMessage: Message = {
     role: 'system',

@@ -67,7 +67,8 @@ export type SubscriptionOpening =
   | {
       readonly kind: 'open'
       readonly hello: SubscriptionHello
-      readonly events: readonly EventEnvelope[]
+      /** Where the retained events the subscriber asked for start. */
+      readonly fromSeq: number
     }
 
 export type SubscriptionRead =
@@ -324,6 +325,10 @@ export function pushSubscriptionEvents(
   return { ...attachment, cursor }
 }
 
+/**
+ * Greets a new subscriber. The caller then sends the retained events from `opening.fromSeq`, a
+ * page at a time, with `pushSubscriptionEvents`. Undefined after the socket is closed for resync.
+ */
 export function openSubscription(
   socket: SubscriptionSender,
   attachment: SubscriptionAttachment,
@@ -340,7 +345,7 @@ export function openSubscription(
     return undefined
   }
 
-  return pushSubscriptionEvents(socket, opening.events, attachment, {
+  return pushSubscriptionEvents(socket, [], attachment, {
     ...options,
     head: opening.hello.head,
   })
