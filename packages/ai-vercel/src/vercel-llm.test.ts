@@ -275,6 +275,23 @@ describe("the model's own thinking", () => {
     })
   }
 
+  test('is heard as it streams, and can be turned off', async () => {
+    const model = thinker()
+    const heard: string[] = []
+
+    await vercelLlm({ model }).complete({
+      ...thinkingArgs([ask]),
+      thinking: 'off',
+      onThinkingDelta: (delta) => void heard.push(delta),
+    })
+
+    expect(heard).toEqual(['The total is ', 'off by one.'])
+    expect(model.doStreamCalls[0]?.reasoning).toBe('none')
+
+    await vercelLlm({ model, stream: false }).complete(thinkingArgs([ask]))
+    expect(model.doGenerateCalls.at(-1)?.reasoning).not.toBe('none')
+  })
+
   test('is left off a reply that had none', () => {
     expect(toModelMessages([{ role: 'assistant', content: 'Done.' }])).toEqual([
       { role: 'assistant', content: 'Done.' },

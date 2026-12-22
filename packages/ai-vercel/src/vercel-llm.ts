@@ -68,7 +68,7 @@ function toAiTools(specs: ReadonlyArray<LlmToolSpec>): ToolSet {
 
 export interface VercelLlmOptions {
   readonly model: LanguageModel
-  /** Prefer streamText when the turn supplies `onTextDelta`. Default true. */
+  /** Prefer streamText when the turn supplies `onTextDelta` or `onThinkingDelta`. Default true. */
   readonly stream?: boolean
   /**
    * Reads the files attached to messages. Without it, an attachment is sent by its `url` when
@@ -177,9 +177,10 @@ export function vercelLlm(options: VercelLlmOptions): LlmAdapter {
             abortSignal: args.signal,
             temperature: args.settings?.temperature,
             maxOutputTokens: args.settings?.maxTokens,
+            ...(args.thinking === 'off' && { reasoning: 'none' as const }),
           }
 
-          if (streamEnabled && args.onTextDelta) {
+          if (streamEnabled && (args.onTextDelta || args.onThinkingDelta)) {
             const result = streamText(request)
 
             yield* Stream.fromAsyncIterable(
@@ -187,10 +188,14 @@ export function vercelLlm(options: VercelLlmOptions): LlmAdapter {
               (cause) => new VercelLlmError(cause),
             ).pipe(
               Stream.runForEach((part) => {
-                const delta = part.type === 'text-delta' && 'text' in part ? part.text : ''
-                return delta
+                const delta =
+                  part.type === 'text-delta' || part.type === 'reasoning-delta' ? part.text : ''
+
+                const heard = part.type === 'text-delta' ? args.onTextDelta : args.onThinkingDelta
+
+                return delta && heard
                   ? Effect.tryPromise({
-                      try: () => Promise.resolve(args.onTextDelta?.(delta)),
+                      try: () => Promise.resolve(heard(delta)),
                       catch: (cause) => new VercelLlmError(cause),
                     })
                   : Effect.void
