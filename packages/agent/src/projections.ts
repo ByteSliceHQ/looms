@@ -87,6 +87,7 @@ export const conversation = agentModule.projection({
           toolCallId: raw.toolCallId ?? undefined,
           name: raw.name ?? undefined,
           toolCalls,
+          reasoning: raw.reasoning,
           ...attachmentsField(raw.attachments),
         }
 

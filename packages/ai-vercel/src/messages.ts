@@ -1,10 +1,14 @@
 import { type JSONValue, type ModelMessage } from 'ai'
 import { Option, Predicate, Schema } from 'effect'
 
-import type { AgentRunContext, Attachment, Message, ToolCall } from '@looms/agent'
+import type { AgentRunContext, Attachment, Message, ReasoningPart, ToolCall } from '@looms/agent'
 import type { JsonValue } from '@looms/core'
 
 const decodeJson = Schema.decodeOption(Schema.fromJsonString(Schema.Json))
+
+const decodeMetadata = Schema.decodeUnknownOption(
+  Schema.Record(Schema.String, Schema.Record(Schema.String, Schema.Json)),
+)
 
 function toAiJson(value: Schema.Json): JSONValue {
   if (
@@ -138,6 +142,48 @@ function userContent(
   return text ? [{ type: 'text', text }, ...parts] : parts
 }
 
+/** Provider metadata as the AI SDK types it: one JSON object per provider. */
+type ProviderMetadata = Record<string, Record<string, JSONValue>>
+
+type AssistantPart =
+  | { type: 'reasoning'; text: string; providerOptions?: ProviderMetadata }
+  | { type: 'text'; text: string }
+  | { type: 'tool-call'; toolCallId: string; toolName: string; input: JsonValue }
+
+function toProviderMetadata(metadata: NonNullable<ReasoningPart['metadata']>): ProviderMetadata {
+  return Object.fromEntries(
+    Object.entries(metadata).map(([provider, fields]) => [
+      provider,
+      Object.fromEntries(Object.entries(fields).map(([name, value]) => [name, toAiJson(value)])),
+    ]),
+  )
+}
+
+/** The thinking behind a reply, from a step's `reasoning`, in the form a message keeps it. */
+export function toLoomsReasoning(
+  parts: ReadonlyArray<{
+    readonly type: string
+    readonly text?: string
+    readonly providerOptions?: unknown
+  }>,
+): ReasoningPart[] {
+  return parts.flatMap((part) => {
+    if (part.type !== 'reasoning') {
+      return []
+    }
+
+    const text = part.text ?? ''
+    const metadata = Option.getOrUndefined(decodeMetadata(part.providerOptions))
+
+    // Encrypted thinking has no text, only metadata.
+    if (text === '' && metadata === undefined) {
+      return []
+    }
+
+    return [metadata === undefined ? { text } : { text, metadata }]
+  })
+}
+
 export function toModelMessages(
   messages: readonly Message[],
   options: ToModelMessagesOptions = {},
@@ -154,16 +200,22 @@ export function toModelMessages(
 
       case 'assistant': {
         const toolCalls = message.toolCalls ?? []
+        const reasoning = message.reasoning ?? []
 
-        if (toolCalls.length === 0) {
+        if (toolCalls.length === 0 && reasoning.length === 0) {
           converted.push({ role: 'assistant', content: message.content })
           break
         }
 
-        const content: Array<
-          | { type: 'text'; text: string }
-          | { type: 'tool-call'; toolCallId: string; toolName: string; input: JsonValue }
-        > = []
+        const content: AssistantPart[] = reasoning.map((part) =>
+          part.metadata === undefined
+            ? { type: 'reasoning', text: part.text }
+            : {
+                type: 'reasoning',
+                text: part.text,
+                providerOptions: toProviderMetadata(part.metadata),
+              },
+        )
 
         if (message.content) {
           content.push({ type: 'text', text: message.content })

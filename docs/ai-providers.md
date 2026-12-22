@@ -73,6 +73,12 @@ Images are sent as image parts and everything else as file parts. Return `null` 
 
 A tool can show the model a file too. When a tool result has an `attachments` list at its top level, the files are sent to the model beside the result. A file the adapter cannot read is left out, and the result's own JSON still names it. Whether a provider accepts files in a tool result depends on the provider and the media type.
 
+## Thinking between tool calls
+
+A reasoning model's thinking is kept with the reply it came before, as `message.reasoning`, and `vercelLlm` sends it back on every later call. Without it the model starts each turn having forgotten why it made its last tool call, and some providers refuse the request. Each part has its `text` and the provider's own `metadata`, such as a signature, which goes back unchanged. Compaction drops the thinking along with the messages it summarizes.
+
+A custom adapter built on the AI SDK returns `reasoning: toLoomsReasoning(result.finalStep.reasoning)` on its assistant message, and `toModelMessages` replays it.
+
 ## Conversational agents and stopping
 
 ```ts

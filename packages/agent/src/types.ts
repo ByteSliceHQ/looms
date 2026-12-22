@@ -42,9 +42,26 @@ export const AttachmentSchema = Schema.Struct({
 })
 export type Attachment = Schema.Schema.Type<typeof AttachmentSchema>
 
+/**
+ * One stretch of a model's thinking, kept so the next call can hand it back. `metadata` is what
+ * the provider sent beside the text, by provider name, such as a signature. It goes back as it came.
+ */
+export const ReasoningPartSchema = Schema.Struct({
+  text: Schema.String,
+  metadata: Schema.optional(
+    Schema.Record(Schema.String, Schema.Record(Schema.String, Schema.Json)),
+  ),
+})
+export type ReasoningPart = Schema.Schema.Type<typeof ReasoningPartSchema>
+
 export const MessageSchema = Schema.Struct({
   role: MessageRoleSchema,
   content: Schema.String,
+  /**
+   * What the model thought before an assistant message, for adapters to send back with it. A
+   * model that is not shown its own thinking works the same things out again on every call.
+   */
+  reasoning: Schema.optional(Schema.Array(ReasoningPartSchema)),
   attachments: Schema.optional(Schema.Array(AttachmentSchema)),
   toolCallId: Schema.optional(Schema.String),
   name: Schema.optional(Schema.String),

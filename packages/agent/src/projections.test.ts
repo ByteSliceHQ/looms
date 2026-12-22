@@ -53,6 +53,19 @@ describe('agent projections with Effect schemas', () => {
     expect(result.lines[2]?.content).toBe(JSON.stringify({ matches: 3 }))
   })
 
+  test('conversation keeps the thinking behind a reply, with its metadata', () => {
+    const reasoning = [{ text: 'Off by one.', metadata: { anthropic: { signature: 'sig_1' } } }]
+
+    const events = assignSeq([
+      at('agent.message', {
+        turn: 1,
+        message: { role: 'assistant', content: 'Fixed.', reasoning },
+      }),
+    ])
+
+    expect(project(conversation, events).lines[0]?.reasoning).toEqual(reasoning)
+  })
+
   test('tokenUsage projection attaches TokenTotalsSchema as shape', () => {
     expect(tokenUsage.shape).toBe(TokenTotalsSchema)
     expect(tokenUsage.initialState).toEqual({ input: 0, output: 0 })
