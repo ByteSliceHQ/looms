@@ -1,4 +1,4 @@
-import { Cause, Data, Effect, Semaphore } from 'effect'
+import { Cause, Data, Deferred, Effect, Semaphore } from 'effect'
 
 import type { EventStore, EventStoreError } from '@looms/core'
 
@@ -165,6 +165,8 @@ export function createProjectorDelivery(
   const now = options.now ?? Date.now
   const initialized = new Map<string, Promise<void>>()
   const exclusive = new Map<string, Semaphore.Semaphore>()
+  /** Deliveries waiting for the one in progress, by the same key. */
+  const waiting = new Map<string, Deferred.Deferred<void, ProjectorDeliveryFailure>>()
 
   const observe = (event: ProjectorObservation): void => {
     try {
@@ -355,22 +357,48 @@ export function createProjectorDelivery(
       }
     })
 
-  /** One delivery at a time per run and projector; independent projectors still run in parallel. */
+  /**
+   * One delivery at a time per run and projector; independent projectors still run in parallel.
+   * One more may wait for it, and reads the log once it starts, so whoever asks meanwhile joins
+   * that one: a slow projector is not owed a delivery for every append.
+   */
   const deliverExclusive = (
     runId: string,
     projector: Projector,
     force: boolean,
-  ): Effect.Effect<void, ProjectorDeliveryFailure> => {
-    const key = `${runId}:${projectorIdentity(projector)}`
-    let semaphore = exclusive.get(key)
+  ): Effect.Effect<void, ProjectorDeliveryFailure> =>
+    Effect.suspend(() => {
+      const key = `${runId}:${projectorIdentity(projector)}`
+      const joined = waiting.get(key)
 
-    if (!semaphore) {
-      semaphore = Semaphore.makeUnsafe(1)
-      exclusive.set(key, semaphore)
-    }
+      // A forced delivery ignores the backoff, which one already waiting may not.
+      if (joined && !force) {
+        return Deferred.await(joined)
+      }
 
-    return Semaphore.withPermits(semaphore, 1, deliverProjector(runId, projector, force))
-  }
+      let semaphore = exclusive.get(key)
+
+      if (!semaphore) {
+        semaphore = Semaphore.makeUnsafe(1)
+        exclusive.set(key, semaphore)
+      }
+
+      const own = Deferred.makeUnsafe<void, ProjectorDeliveryFailure>()
+
+      const leave = Effect.sync(() => {
+        if (waiting.get(key) === own) {
+          waiting.delete(key)
+        }
+      })
+
+      waiting.set(key, own)
+
+      return Semaphore.withPermits(
+        semaphore,
+        1,
+        Effect.andThen(leave, deliverProjector(runId, projector, force)),
+      ).pipe(Effect.onExit((exit) => Effect.andThen(leave, Deferred.done(own, exit))))
+    })
 
   const findProjector = (name: string, version: string | undefined) =>
     projectors.find(

@@ -1362,6 +1362,89 @@ describe('in-process effect liveness', () => {
   })
 })
 
+describe('delivery while an alarm is running', () => {
+  test('an effect gets what a projector passes on from an event signalled meanwhile', async () => {
+    const runId = 'run_waits_for_projector'
+    const told = Promise.withResolvers<void>()
+    let asking = false
+
+    // Like an agent's turn that waits for a person's answer, which a projector hands it.
+    const ask = defineEffect({
+      type: 'asked.wait',
+      placement: 'local',
+      execute: (_input, ctx) =>
+        Effect.promise(() => {
+          asking = true
+          return told.promise.then(() => [
+            { type: 'asked.done', payload: {}, threadId: ctx.threadId },
+          ])
+        }),
+    })
+
+    const module = defineRuntimeModule({
+      namespace: 'asked',
+      protocolVersion: '1.0.0',
+      events: defineEventCatalog('asked', {
+        done: Schema.Struct({}),
+        answer: Schema.Struct({}),
+      }),
+      effects: { ask },
+      threads: {
+        'asked-job': defineThread<{ done: boolean }>({
+          kind: 'asked-job',
+          initialState: () => ({ done: false }),
+          step: (state, event) => (event.type === 'asked.done' ? { done: true } : state),
+          effects: (state) => (state.done ? [complete({ ok: true })] : [invoke(ask, null, 'ask')]),
+        }),
+      },
+      definitions: [{ kind: 'asked-job', name: 'asked-job', version: 'v1', input: Schema.Null }],
+    })
+
+    class AskedObject extends LoomsDurableObject {
+      override configure(): LoomsDurableObjectConfig {
+        return {
+          modules: [module],
+          projectors: [
+            {
+              name: 'relay',
+              version: '1',
+              project: async (events) => {
+                if (events.some((event) => event.type === 'asked.answer')) {
+                  told.resolve()
+                }
+              },
+            },
+          ],
+        }
+      }
+    }
+
+    const storage = sqliteStorage()
+    // SAFETY: the test stands in for a Durable Object state.
+    // @ts-expect-error fake Durable Object state
+    const object = new AskedObject(objectContext(runId, storage), {})
+
+    await object.launch({ runId, kind: 'asked-job', definitionName: 'asked-job' })
+
+    // The platform runs one alarm at a time, so no other is fired until this one returns.
+    const alarm = storage.deleteAlarm().then(() => object.alarm())
+    await waitFor(() => asking)
+
+    await object.signal([{ type: 'asked.answer', payload: {}, threadId: null }], {
+      wake: 'schedule',
+    })
+
+    await Promise.race([
+      alarm,
+      Bun.sleep(1_000).then(() => {
+        throw new Error('the projector was not delivered to while the alarm ran')
+      }),
+    ])
+
+    expect((await object.getRun()).status).toBe('completed')
+  })
+})
+
 describe('a wake owed by an alarm', () => {
   test('survives an object rebuilt by a request before the alarm fires', async () => {
     const runId = 'run_owed_wake'

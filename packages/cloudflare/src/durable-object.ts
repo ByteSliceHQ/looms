@@ -34,6 +34,7 @@ import {
 } from '@looms/runtime'
 
 import { durableObjectAlarms, type DurableObjectAlarms } from './alarm-scheduler'
+import { awakeDelivery, type AwakeDelivery } from './awake-delivery'
 import {
   deleteTerminalRunStorage,
   type DeleteTerminalRunStorageOptions,
@@ -97,6 +98,7 @@ export abstract class LoomsDurableObject<Env = unknown> extends DurableObject<En
   private cellPromise?: Promise<ActorCell>
   private store?: DurableObjectEventStore
   private alarms?: DurableObjectAlarms
+  private awake?: AwakeDelivery
   private authorize: Authorize = defaultAuthorize
 
   abstract configure(env: Env): LoomsDurableObjectConfig | Promise<LoomsDurableObjectConfig>
@@ -136,14 +138,28 @@ export abstract class LoomsDurableObject<Env = unknown> extends DurableObject<En
           Effect.succeed(null),
       )
 
+      // waitUntil keeps the isolate alive until delivery finishes without holding up the wake, and
+      // failed work is retried from durable cursors.
+      const awake = awakeDelivery(() => {
+        const delivery = this.store?.projectorDelivery
+
+        if (delivery) {
+          this.ctx.waitUntil(Effect.runPromise(delivery.deliver(runId)))
+        }
+      })
+
       const store = durableObjectEventStore(this.ctx, {
         projectors: config.projectors,
-        scheduleProjectorRetry: alarms.scheduleAtEarliest,
+        // The alarm is set even when one is running and takes the request, so delivery is still
+        // owed should this instance be lost.
+        scheduleProjectorRetry: (at) =>
+          Effect.andThen(awake.request(at), alarms.scheduleAtEarliest(at)),
         blobs: config.blobs,
       })
 
       this.store = store
       this.alarms = alarms
+      this.awake = awake
       this.authorize = config.authorize ?? defaultAuthorize
 
       const cell = createActorCell({
@@ -301,6 +317,7 @@ export abstract class LoomsDurableObject<Env = unknown> extends DurableObject<En
           this.cellPromise = undefined
           this.store = undefined
           this.alarms = undefined
+          this.awake = undefined
         }),
       )
     })
@@ -310,19 +327,13 @@ export abstract class LoomsDurableObject<Env = unknown> extends DurableObject<En
   override alarm(): Promise<void> {
     return this.getCell()
       .then((cell) => {
-        const delivery = this.store?.projectorDelivery
-        const runId = this.ctx.id.name ?? ''
-
-        // Projector delivery must not delay timer wakes; waitUntil keeps the
-        // isolate alive until delivery finishes, and failed work is retried from
-        // durable cursors on the next alarm or request.
-        if (delivery) {
-          this.ctx.waitUntil(Effect.runPromise(delivery.deliver(runId)))
-        }
-
         // Otherwise a wake still running here would keep rearming for the deadline that just
         // fired, alongside its liveness deadline, and the alarm would fire again at once.
-        return Effect.runPromise(this.alarms?.fired ?? Effect.void).then(() => cell.wake())
+        const wake = (this.alarms?.fired ?? Effect.void).pipe(
+          Effect.andThen(Effect.promise(() => cell.wake())),
+        )
+
+        return Effect.runPromise(this.awake?.during(wake) ?? wake)
       })
       .then(() => undefined)
   }
