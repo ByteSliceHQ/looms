@@ -436,6 +436,45 @@ describe('projector delivery', () => {
     await pending
   })
 
+  test('asks a slow projector once more, however often delivery is asked for meanwhile', async () => {
+    const source = await Effect.runPromise(makeMemoryEventStore)
+
+    const append = (value: number) =>
+      Effect.runPromise(source.append('run_slow', [event('run_slow', value)]))
+
+    const release = Promise.withResolvers<void>()
+    const pages: number[][] = []
+
+    const slow: Projector = {
+      name: 'slow',
+      version: '1',
+      project: async (events) => {
+        pages.push(events.map((item) => item.seq))
+        await release.promise
+      },
+    }
+
+    const delivery = createProjectorDelivery(
+      source,
+      [slow],
+      sqliteProjectorCursorStore(bunSqliteExec(new Database(':memory:'))),
+    )
+
+    await append(1)
+    const asked = [Effect.runPromise(delivery.deliver('run_slow'))]
+    await Bun.sleep(10)
+
+    for (const value of [2, 3, 4]) {
+      await append(value)
+      asked.push(Effect.runPromise(delivery.deliver('run_slow')))
+    }
+
+    release.resolve()
+    await Promise.all(asked)
+
+    expect(pages).toEqual([[1], [2, 3, 4]])
+  })
+
   test('rewinds to the projector position when the copy is behind the cursor', async () => {
     const source = await Effect.runPromise(makeMemoryEventStore)
 
