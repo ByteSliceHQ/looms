@@ -76,6 +76,24 @@ const SAME_ATTEMPT_STATUSES: ReadonlySet<EffectExecutionRecord['status']> = new 
 ])
 
 /**
+ * Whether an attempt is still waiting to hear how its send went. A worker can take the task and
+ * report on it before the transport answers the host, and what it reported stands: the outcome of
+ * the send would put a started or settled attempt back to one no worker has.
+ */
+export function awaitsDispatchOutcome(
+  state: RunState,
+  attempt: { readonly effectId: string; readonly attempt: number },
+): boolean {
+  const execution = state.effectExecutions[attempt.effectId]
+
+  return (
+    execution !== undefined &&
+    execution.attempt === attempt.attempt &&
+    SAME_ATTEMPT_STATUSES.has(execution.status)
+  )
+}
+
+/**
  * Decides where an outstanding effect runs. An attempt already in flight keeps
  * its durable placement. Otherwise the definition's `placement` wins. Unregistered
  * types go to a configured worker unless it declines them.

@@ -145,6 +145,14 @@ function planWorkerCallback(input: {
 
   const retry = item ? registry.effects.get(item.effect.type)?.retry : undefined
 
+  // `queued` counts: a worker already waiting on the transport can take the task and report back
+  // before the host has heard that the send went through. Telling it `stale` would lose the
+  // attempt, because the consumer drops the message.
+  const notStarted =
+    execution.status === 'queued' ||
+    execution.status === 'dispatched' ||
+    execution.status === 'dispatch_wait'
+
   const notice = (type: 'effect.heartbeat' | 'effect.cancellation'): RuntimeObservation => ({
     type,
     runId,
@@ -156,19 +164,16 @@ function planWorkerCallback(input: {
   switch (callback.kind) {
     case 'started': {
       return Effect.succeed(
-        item && (execution.status === 'dispatched' || execution.status === 'dispatch_wait')
+        item && notStarted
           ? accepted([workerStartedEvent(runId, item, callback.attempt, retry, now, registry.ids)])
           : STALE,
       )
     }
 
     case 'heartbeat': {
-      const implicitStart =
-        execution.status === 'dispatched' || execution.status === 'dispatch_wait'
-
       if (
         !item ||
-        (!implicitStart && execution.status !== 'started' && execution.status !== 'heartbeat')
+        (!notStarted && execution.status !== 'started' && execution.status !== 'heartbeat')
       ) {
         return Effect.succeed(STALE)
       }
@@ -186,7 +191,7 @@ function planWorkerCallback(input: {
       return Effect.succeed(
         accepted(
           [
-            ...(implicitStart
+            ...(notStarted
               ? [workerStartedEvent(runId, item, callback.attempt, retry, now, registry.ids)]
               : []),
             createEvent(

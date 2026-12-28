@@ -321,6 +321,9 @@ gives the parent context for a handler's span.
    `deadlines` holds the schedule-to-start time and the start-to-close and
    heartbeat timeouts from the effect's retry policy.
 2. The worker calls `started` before the schedule-to-start deadline.
+   It may do so as soon as it has the task, even before `dispatch` has returned on
+   the host. Once a worker has reported on an attempt, the outcome of its dispatch
+   changes nothing, so a run's log can hold `worker.started` with no `dispatched`.
 3. Long work calls `heartbeat`. Each accepted heartbeat extends the heartbeat
    deadline without exceeding start-to-close. A heartbeat may include `details`;
    the latest details are kept across retries and sent on the next dispatch.
