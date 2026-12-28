@@ -44,6 +44,9 @@ function earliest(...deadlines: readonly (number | null | undefined)[]): number 
  * liveness deadline. Run state does not hold those, so the deadline the runtime reads back from
  * state can be much later. The inherited alarm is kept until the runtime asks for a wake at or
  * before it, or an alarm fires.
+ *
+ * An alarm that is already set for the right time is left alone, unless that time has passed: it is
+ * then set again, so a run whose alarm the platform lost recovers on its next write or request.
  */
 export function durableObjectAlarms(
   storage: AlarmStorage,
@@ -97,7 +100,14 @@ export function durableObjectAlarms(
         )
 
         if (desired === current) {
-          return
+          const now = yield* Clock.currentTimeMillis
+
+          // An alarm still set after it was due may be one the platform has lost, which nothing
+          // else would set again. The platform clears an alarm before running the handler, so a
+          // handler never finds its own here and cannot keep setting it.
+          if (desired === null || desired > now) {
+            return
+          }
         }
 
         yield* Effect.promise(() =>
