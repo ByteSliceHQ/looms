@@ -1,6 +1,7 @@
 import { Effect } from 'effect'
 
 import {
+  childSettledKey,
   descendantThreadIds,
   isTerminalStatus,
   withCause,
@@ -35,11 +36,11 @@ export function notifyLaunchingParent(
           status === 'completed' ? undefined : root?.cause,
         ),
         threadId: launchedBy.threadId,
-        idempotencyKey: `child-settled:${runId}`,
+        idempotencyKey: childSettledKey(runId),
         origin: { type: 'run', runId },
       },
     ],
-    { idempotencyKey: `child-settled:${runId}` },
+    { idempotencyKey: childSettledKey(runId) },
   )
 }
 

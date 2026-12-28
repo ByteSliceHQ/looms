@@ -1,9 +1,16 @@
 import { Option, Predicate, Schema, Stream, type Effect } from 'effect'
 
-import { isWithdrawnError, WaitConditionSchema, type RuntimeEffect } from './effects'
+import {
+  isPrimitiveEffect,
+  isWithdrawnError,
+  WaitConditionSchema,
+  type RuntimeEffect,
+  type WaitEffect,
+} from './effects'
 import type { EventEnvelope } from './envelope'
 import { createEffectId, typeIds, type LoomsIds } from './ids'
-import { readRunLaunchSource } from './launcher'
+import { childSettledKey, readRunLaunchSource } from './launcher'
+import { matchesWait } from './match'
 import { DEFAULT_DEFINITION_VERSION } from './module'
 import { readAttributes } from './run-context'
 import type { ThreadRecord, OutstandingEffect, RunState, WaitRecord } from './state'
@@ -77,6 +84,7 @@ function cloneState(state: RunState): RunState {
       ? [...state.processedIdempotencyKeys]
       : [],
     launchedRuns: state.launchedRuns ? [...state.launchedRuns] : [],
+    earlySettlements: state.earlySettlements ?? {},
     closeWaiting: state.closeWaiting ?? false,
     childCloseSent: state.childCloseSent ?? false,
     attributes: state.attributes ?? {},
@@ -110,7 +118,52 @@ function addWait(state: RunState, record: WaitRecord): RunState {
 
 function removeWait(state: RunState, waitId: string): RunState {
   const { [waitId]: _removed, ...rest } = state.waits
-  return { ...state, waits: rest }
+  const { [waitId]: _settlement, ...earlySettlements } = state.earlySettlements
+  return { ...state, waits: rest, earlySettlements }
+}
+
+/** The waits a thread has asked for that are not registered yet. */
+function requestedWaits(state: RunState): WaitEffect[] {
+  return state.outstandingEffects.flatMap(({ effect }) =>
+    isPrimitiveEffect(effect) && effect.type === 'runtime.wait' ? [effect] : [],
+  )
+}
+
+/** Keep a child's settlement for each requested wait it answers, until that wait is registered. */
+function keepForRequestedWaits(state: RunState, event: EventEnvelope): RunState {
+  const settlement = { eventId: event.id, type: event.type, payload: event.payload }
+
+  const answered = requestedWaits(state)
+    .filter((effect) => matchesWait(event, effect.on))
+    .map((effect) => [effect.waitId, settlement] as const)
+
+  return answered.length === 0
+    ? state
+    : {
+        ...state,
+        earlySettlements: { ...Object.fromEntries(answered), ...state.earlySettlements },
+      }
+}
+
+/** Drop settlements whose wait is gone, such as those of a thread that has ended. */
+function dropUnwaitedSettlements(state: RunState): RunState {
+  const waitIds = Object.keys(state.earlySettlements)
+
+  if (waitIds.length === 0) {
+    return state
+  }
+
+  const requested = new Set(requestedWaits(state).map((effect) => effect.waitId))
+  const kept = waitIds.filter((waitId) => waitId in state.waits || requested.has(waitId))
+
+  return kept.length === waitIds.length
+    ? state
+    : {
+        ...state,
+        earlySettlements: Object.fromEntries(
+          Object.entries(state.earlySettlements).filter(([waitId]) => kept.includes(waitId)),
+        ),
+      }
 }
 
 function threadWaits(state: RunState, threadId: string): WaitRecord[] {
@@ -552,6 +605,11 @@ function applyProtocol(state: RunState, event: EventEnvelope, registry: FoldRegi
         return state
       }
 
+      // A child quick enough to settle before its launch was recorded is not running any more.
+      if (state.processedIdempotencyKeys.includes(childSettledKey(childRunId))) {
+        return state
+      }
+
       const close = readString(payload, 'close')
 
       if (close !== 'terminate' && close !== 'wait') {
@@ -571,10 +629,13 @@ function applyProtocol(state: RunState, event: EventEnvelope, registry: FoldRegi
         return state
       }
 
-      return {
-        ...state,
-        launchedRuns: state.launchedRuns.filter((run) => run.runId !== childRunId),
-      }
+      return keepForRequestedWaits(
+        {
+          ...state,
+          launchedRuns: state.launchedRuns.filter((run) => run.runId !== childRunId),
+        },
+        event,
+      )
     }
 
     case 'runtime.child.close.requested':
@@ -902,7 +963,8 @@ export function foldEvent(state: RunState, event: EventEnvelope, registry: FoldR
   next = applyProtocol(next, event, registry)
   const effectIdsBeforeDeliver = new Set(next.outstandingEffects.map((item) => item.effectId))
   next = deliver(next, event, registry, settled)
-  return failUnhandledEffect(next, event, registry, effectIdsBeforeDeliver)
+  next = failUnhandledEffect(next, event, registry, effectIdsBeforeDeliver)
+  return dropUnwaitedSettlements(next)
 }
 
 export function foldRun(

@@ -40,6 +40,7 @@ import { DuplicateEffectDispatchError, RuntimeExecutionError } from './errors'
 import {
   cascadedCancellations,
   createEffectFailedEvent,
+  earlySettledWaitEvents,
   groupOutstanding,
   stripSeq,
   synthesizedThreadFailed,
@@ -378,6 +379,27 @@ export function createWakeEngine(options: WakeEngineOptions): LoomsRuntime['wake
               }
             })
 
+          // Appends what was planned from this cursor, or only reloads the run when another
+          // writer got there first, so the caller plans again from fresh state.
+          const appendAtTail = (events: ReadonlyArray<EventEnvelope>) =>
+            Effect.gen(function* () {
+              const batch = stripSeq(events)
+
+              const append = yield* appendObserved(store, runId, batch, {
+                expectedTail: cursor.seq,
+              }).pipe(
+                Effect.asSome,
+                Effect.catchTag('EventStoreConflictError', () => Effect.succeedNone),
+              )
+
+              if (Option.isNone(append)) {
+                runCache.delete(runId)
+                return yield* loadCursor(store, runId)
+              }
+
+              return yield* applyAppend(store, runId, cursor, batch, append.value)
+            })
+
           const attemptFor = (item: OutstandingEffect): number => {
             const execution = cursor.state.effectExecutions[item.effectId]
 
@@ -543,30 +565,25 @@ export function createWakeEngine(options: WakeEngineOptions): LoomsRuntime['wake
                 })
               }
 
-              const append =
-                deadlinePlan.timerNotices.length > 0
-                  ? yield* appendObserved(store, runId, stripSeq(deadlinePlan.events), {
-                      expectedTail: cursor.seq,
-                    }).pipe(
-                      Effect.asSome,
-                      Effect.catchTag('EventStoreConflictError', () => Effect.succeedNone),
-                    )
-                  : Option.some(yield* appendObserved(store, runId, stripSeq(deadlinePlan.events)))
-
-              if (Option.isNone(append)) {
-                runCache.delete(runId)
-                cursor = yield* loadCursor(store, runId)
+              if (deadlinePlan.timerNotices.length > 0) {
+                cursor = yield* appendAtTail(deadlinePlan.events)
                 continue
               }
 
-              cursor = yield* applyAppend(
-                store,
-                runId,
-                cursor,
-                stripSeq(deadlinePlan.events),
-                append.value,
-              )
+              const batch = stripSeq(deadlinePlan.events)
+              const append = yield* appendObserved(store, runId, batch)
+              cursor = yield* applyAppend(store, runId, cursor, batch, append)
+              continue
+            }
 
+            // A child run can settle while its launch is still being recorded, before the wait
+            // for it is in the log. The settlement was kept, so the wait is satisfied from it.
+            const earlySettled = earlySettledWaitEvents(state).map((input) =>
+              createEvent(runId, input, { ids: registry.ids }),
+            )
+
+            if (!draining && earlySettled.length > 0) {
+              cursor = yield* appendAtTail(earlySettled)
               continue
             }
 
