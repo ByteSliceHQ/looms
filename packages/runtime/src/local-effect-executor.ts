@@ -1,4 +1,12 @@
-import { Effect, Option, Predicate, type Context, type ManagedRuntime } from 'effect'
+import {
+  Deferred,
+  Effect,
+  Fiber,
+  Option,
+  Predicate,
+  type Context,
+  type ManagedRuntime,
+} from 'effect'
 
 import {
   createEvent,
@@ -86,16 +94,48 @@ function runLaunchedPayload(args: LaunchRunArgs, targetRunId: string, effectId: 
   return { ...base, close: args.close }
 }
 
+/** How long an attempt that ended waits for a target to answer a launch it was sent. */
+const LAUNCH_ANSWER_TIMEOUT_MS = 10_000
+
+/** The launches one attempt made, each as its `runtime.run.launched` event. */
+interface AttemptLaunches {
+  readonly accepted: EventEnvelope[]
+  /** Sent and not answered yet. Each completes when the target accepts or refuses it. */
+  readonly unanswered: Map<EventEnvelope, Deferred.Deferred<void>>
+}
+
+/**
+ * Waits for the targets of the launches an attempt still has out. An attempt can be aborted or
+ * time out while a target is accepting its launch, and that run starts all the same: without the
+ * event, nothing would close it with the run that launched it. A target that does not answer in
+ * time may have started the run too, so its launch counts as accepted.
+ */
+const launchesAnswered = (launches: AttemptLaunches): Effect.Effect<void> =>
+  Effect.forEach(
+    [...launches.unanswered],
+    ([event, answered]) =>
+      Deferred.await(answered).pipe(
+        Effect.timeoutOption(LAUNCH_ANSWER_TIMEOUT_MS),
+        Effect.map((answer) => {
+          if (Option.isNone(answer)) {
+            launches.accepted.push(event)
+          }
+        }),
+      ),
+    { concurrency: 'unbounded', discard: true },
+  )
+
 /**
  * Stamps every launch with the effect that made it, replacing anything the handler passed, and
- * records a `runtime.run.launched` event for each launch the target accepts.
+ * records a `runtime.run.launched` event for each launch the target accepts. A launch that was
+ * sent runs in a fiber of its own, so its attempt can end without it; see `launchesAnswered`.
  */
 function launcherFor(
   launcher: RunLauncher,
   runId: string,
   context: RunContext,
   item: OutstandingEffect,
-  launched: EventEnvelope[],
+  launches: AttemptLaunches,
   ids: LoomsIds,
   trace: TraceContext | null,
 ): RunLauncher {
@@ -125,32 +165,50 @@ function launcherFor(
 
       return supplied.pipe(
         Effect.flatMap((secrets) =>
-          launcher.launch({
-            ...args,
-            runId: targetRunId,
-            launchedBy,
-            correlationId: context.correlationId,
-            attributes,
-            secrets,
-            trace: args.trace ?? trace ?? undefined,
-          }),
-        ),
-        Effect.tap(() =>
-          Effect.sync(() => {
-            launched.push(
-              createEvent(
-                runId,
-                {
-                  type: 'runtime.run.launched',
-                  payload: runLaunchedPayload(args, targetRunId, item.effectId),
-                  threadId: item.threadId,
-                  causationId: item.causingEventId,
-                  correlationId: context.correlationId,
-                  origin: { type: 'thread', threadId: item.threadId },
-                },
-                { ids },
-              ),
+          Effect.uninterruptibleMask((restore) => {
+            const answered = Deferred.makeUnsafe<void>()
+
+            const event = createEvent(
+              runId,
+              {
+                type: 'runtime.run.launched',
+                payload: runLaunchedPayload(args, targetRunId, item.effectId),
+                threadId: item.threadId,
+                causationId: item.causingEventId,
+                correlationId: context.correlationId,
+                origin: { type: 'thread', threadId: item.threadId },
+              },
+              { ids },
             )
+
+            launches.unanswered.set(event, answered)
+
+            return launcher
+              .launch({
+                ...args,
+                runId: targetRunId,
+                launchedBy,
+                correlationId: context.correlationId,
+                attributes,
+                secrets,
+                trace: args.trace ?? trace ?? undefined,
+              })
+              .pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    launches.accepted.push(event)
+                  }),
+                ),
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    launches.unanswered.delete(event)
+                    Deferred.doneUnsafe(answered, Effect.void)
+                  }),
+                ),
+                // Started at once: waiting for a later turn would let the runs it launches get ahead.
+                Effect.forkDetach({ startImmediately: true }),
+                Effect.flatMap((sent) => restore(Fiber.join(sent))),
+              )
           }),
         ),
       )
@@ -223,7 +281,7 @@ export function executeLocalEffects(
           }
 
           const retry = registry.effects.get(item.effect.type)?.retry
-          const launched: EventEnvelope[] = []
+          const launches: AttemptLaunches = { accepted: [], unanswered: new Map() }
           const attemptNumber = input.attempts.get(item.effectId) ?? 1
 
           const admission = yield* admitOrFailAttempt({
@@ -298,7 +356,7 @@ export function executeLocalEffects(
               input.runId,
               input.context,
               item,
-              launched,
+              launches,
               registry.ids,
               attemptTrace,
             ),
@@ -340,7 +398,8 @@ export function executeLocalEffects(
           )
 
           // A launch the target accepted happened even if the attempt was later aborted or failed.
-          produced.push(...launched)
+          yield* launchesAnswered(launches)
+          produced.push(...launches.accepted)
 
           if (settled._tag === 'aborted') {
             continue
