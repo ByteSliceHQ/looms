@@ -32,6 +32,7 @@ function runningState(overrides: Partial<RunState> = {}): RunState {
     completedEffectIds: [],
     processedIdempotencyKeys: [],
     launchedRuns: [],
+    earlySettlements: {},
     closeWaiting: false,
     childCloseSent: false,
     ...overrides,

@@ -39,6 +39,7 @@ import {
   type SnapshotStore,
   type LoomsIds,
   type ComposedRegistry,
+  type WaitRecord,
 } from '@looms/core'
 
 import type { EffectWorkerDeadlines, EffectWorkerTask } from './types'
@@ -419,6 +420,35 @@ export function cascadedCancellations(
   }))
 }
 
+function waitSatisfied(
+  record: WaitRecord,
+  event: Pick<EventEnvelope, 'id' | 'type' | 'payload'>,
+): EventInput {
+  return {
+    type: 'runtime.wait.satisfied',
+    payload: asJson({
+      waitId: record.waitId,
+      tag: record.tag ?? null,
+      event: { id: event.id, type: event.type, payload: event.payload },
+    }),
+    threadId: record.threadId,
+    causationId: event.id,
+  }
+}
+
+/** Satisfies each registered wait whose child run settled before the wait was registered. */
+export function earlySettledWaitEvents(state: RunState): EventInput[] {
+  // A closing run ends its own threads once its children are gone, so their waits stay as they are.
+  if (state.closeWaiting) {
+    return []
+  }
+
+  return Object.entries(state.earlySettlements).flatMap(([waitId, settlement]) => {
+    const record = state.waits[waitId]
+    return record ? [waitSatisfied(record, { ...settlement, id: settlement.eventId })] : []
+  })
+}
+
 export function waitSatisfiedEvents(
   state: RunState,
   events: readonly EventEnvelope[],
@@ -434,17 +464,7 @@ export function waitSatisfiedEvents(
     const matches = matchingWaits(event, Object.values(remaining))
 
     for (const record of matches) {
-      produced.push({
-        type: 'runtime.wait.satisfied',
-        payload: asJson({
-          waitId: record.waitId,
-          tag: record.tag ?? null,
-          event: { id: event.id, type: event.type, payload: event.payload },
-        }),
-        threadId: record.threadId,
-        causationId: event.id,
-      })
-
+      produced.push(waitSatisfied(record, event))
       delete remaining[record.waitId]
     }
   }

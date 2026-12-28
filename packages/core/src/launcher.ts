@@ -54,6 +54,11 @@ export interface LaunchRunArgs {
   readonly trace?: TraceContext
 }
 
+/** The idempotency key a child run's `runtime.child.settled` reaches its launching run with. */
+export function childSettledKey(childRunId: string): string {
+  return `child-settled:${childRunId}`
+}
+
 /** Enough of a run to decide whether a previous fire is still in progress. */
 export interface RunStatusSnapshot {
   readonly status: RunStatus

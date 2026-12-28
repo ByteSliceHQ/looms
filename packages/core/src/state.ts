@@ -104,6 +104,13 @@ export interface LaunchedRun {
   close: ChildClose
 }
 
+/** A `runtime.child.settled` event a wait will be satisfied with once it is registered. */
+export interface EarlySettlement {
+  eventId: string
+  type: string
+  payload: JsonValue
+}
+
 export interface RunState {
   runId: string
   status: RunStatus
@@ -120,6 +127,11 @@ export interface RunState {
   processedIdempotencyKeys: readonly string[]
   /** Child runs this run launched and has not yet seen settle. */
   launchedRuns: readonly LaunchedRun[]
+  /**
+   * Child runs that settled while the wait for them was still to be registered, by wait id. A
+   * launch and its wait reach the log together, so a quick child can settle before both.
+   */
+  earlySettlements: { [waitId: string]: EarlySettlement }
   /** The run is cancelling and will not finish until `wait` children settle. */
   closeWaiting: boolean
   /** Child runs were already asked to stop because this run closed. */
@@ -251,6 +263,14 @@ export const RunStateSchema = Schema.Struct({
       close: Schema.Union([Schema.Literal('terminate'), Schema.Literal('wait')]),
     }),
   ).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
+  earlySettlements: Schema.Record(
+    Schema.String,
+    Schema.Struct({
+      eventId: Schema.String,
+      type: Schema.String,
+      payload: JsonValueSchema,
+    }),
+  ).pipe(Schema.withDecodingDefaultKey(Effect.succeed({}))),
   closeWaiting: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
   childCloseSent: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
 })
@@ -270,6 +290,7 @@ export function emptyRunState(runId: string): RunState {
     completedEffectIds: [],
     processedIdempotencyKeys: [],
     launchedRuns: [],
+    earlySettlements: {},
     closeWaiting: false,
     childCloseSent: false,
   }

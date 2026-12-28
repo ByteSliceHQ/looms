@@ -306,6 +306,7 @@ export function toThreadTree(state: TreeBuildState): ThreadTree {
     completedEffectIds: [],
     processedIdempotencyKeys: [],
     launchedRuns: [],
+    earlySettlements: {},
     closeWaiting: false,
     childCloseSent: false,
   })
