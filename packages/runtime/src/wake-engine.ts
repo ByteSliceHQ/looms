@@ -57,7 +57,12 @@ import {
 import type { RunSecrets } from './run-secrets'
 import type { LoomsRuntime, EffectWorker } from './types'
 import type { WakeScheduler } from './wake-scheduler'
-import { dispatchWorkerEffect, isWorkerEffect, planWorkerEffects } from './worker-effect-dispatch'
+import {
+  awaitsDispatchOutcome,
+  dispatchWorkerEffect,
+  isWorkerEffect,
+  planWorkerEffects,
+} from './worker-effect-dispatch'
 
 type SettledGroup = {
   readonly groupKey: string
@@ -694,19 +699,32 @@ export function createWakeEngine(options: WakeEngineOptions): LoomsRuntime['wake
                   { ids: registry.ids },
                 )
 
-                const dispatchAppend = yield* appendObserved(
-                  store,
-                  runId,
-                  stripSeq([dispatchEvent]),
+                // The worker may have reported on the attempt while its send was being answered, so
+                // the outcome is recorded only on an attempt that is still waiting for it.
+                const outcome = yield* repository.commit(store, runId, (latest) =>
+                  Effect.succeed({
+                    events: awaitsDispatchOutcome(latest.state, {
+                      effectId: workerPlan.item.effectId,
+                      attempt: workerPlan.attempt,
+                    })
+                      ? [dispatchEvent]
+                      : [],
+                    value: undefined,
+                  }),
                 )
 
-                cursor = yield* applyAppend(
-                  store,
-                  runId,
-                  cursor,
-                  stripSeq([dispatchEvent]),
-                  dispatchAppend,
-                )
+                // The commit read the log to its tail, so no live append is left to skip over.
+                executionContext.liveCount = 0
+
+                cursor = outcome.append
+                  ? yield* applyAppend(
+                      store,
+                      runId,
+                      outcome.cursor,
+                      stripSeq([dispatchEvent]),
+                      outcome.append,
+                    )
+                  : outcome.cursor
               }
 
               continue
