@@ -1,5 +1,21 @@
 # @swirls/looms
 
+## 0.43.3
+
+### Patch Changes
+
+- de57b91: Canceling a run now also cancels a run it was in the middle of launching. The cancel aborted the
+  launching effect while the target was still accepting the launch, so the child started and the
+  parent had no record of it: nothing closed the child, and canceling the parent again did not reach
+  it. An attempt that is aborted or times out now waits up to ten seconds for the targets of the
+  launches it sent, and records them.
+- 89656c7: A run no longer waits forever for a child run that finished very quickly. A launch and the wait for
+  its child reach the log together, once every launch of the step has been answered, so a quick child
+  could settle before the wait existed and nothing looked back at it. The run now keeps such a
+  settlement and satisfies the wait with it as soon as the wait is registered. A child that settled
+  before its launch was recorded is also no longer counted as running, which could hold up canceling
+  a run that waits for its children to close.
+
 ## 0.43.2
 
 ### Patch Changes
