@@ -62,14 +62,23 @@ const decodeRunResponse = Schema.decodeUnknownSync(
   }),
 )
 
-function fakeAlarmStorage(initial: number | null): AlarmStorage & { current(): number | null } {
+interface FakeAlarmStorage extends AlarmStorage {
+  current(): number | null
+  /** Every time passed to `setAlarm`, in order. */
+  readonly sets: readonly number[]
+}
+
+function fakeAlarmStorage(initial: number | null): FakeAlarmStorage {
   let alarm = initial
+  const sets: number[] = []
 
   return {
     current: () => alarm,
+    sets,
     getAlarm: async () => alarm,
     setAlarm: async (at) => {
       alarm = at instanceof Date ? +at : at
+      sets.push(alarm)
     },
     deleteAlarm: async () => {
       alarm = null
@@ -172,6 +181,34 @@ describe('@looms/cloudflare', () => {
 
     await Effect.runPromise(alarms.scheduler.cancel('run_1'))
     expect(storage.current()).toBeNull()
+  })
+
+  test('durableObjectAlarms sets an overdue alarm again when the deadline has not changed', async () => {
+    // The storage still reports the alarm an earlier instance set, but the platform has lost it.
+    const overdue = Date.now() - 12_000
+    const storage = fakeAlarmStorage(overdue)
+    const alarms = durableObjectAlarms(storage)
+
+    await Effect.runPromise(alarms.scheduleAtEarliest(Date.now()))
+    expect(storage.sets).toEqual([overdue])
+
+    // The alarm fires once set again. Nothing is owed after it, so it is not set a further time.
+    await storage.deleteAlarm()
+    await Effect.runPromise(alarms.fired)
+    await Effect.runPromise(alarms.scheduler.cancel('run_1'))
+    expect(storage.sets).toEqual([overdue])
+    expect(storage.current()).toBeNull()
+  })
+
+  test('durableObjectAlarms leaves a future alarm alone when the deadline has not changed', async () => {
+    const future = Date.now() + 60_000
+    const storage = fakeAlarmStorage(future)
+    const alarms = durableObjectAlarms(storage)
+
+    await Effect.runPromise(alarms.scheduler.schedule('run_1', future))
+    await Effect.runPromise(alarms.scheduleAtEarliest(future + 1_000))
+    expect(storage.sets).toEqual([])
+    expect(storage.current()).toBe(future)
   })
 
   test('routeToDurableObject handles health and rejects global runs listing', async () => {
