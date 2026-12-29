@@ -7,6 +7,7 @@ import {
   defineEffect,
   defineRuntimeModule,
   defineThread,
+  EffectDispatchRefused,
   failEffect,
   invoke,
   makeMemoryEventStore,
@@ -734,39 +735,74 @@ describe('durable external effect workers', () => {
     await looms.stop()
   })
 
-  test('an acknowledged dispatch rejection retries under the policy', async () => {
-    const dispatched: EffectWorkerTask[] = []
+  test.each(['acknowledged', 'unacknowledged'] as const)(
+    'an outage of an %s transport costs an effect none of its attempts',
+    async (dispatchSemantics) => {
+      const dispatched: EffectWorkerTask[] = []
+
+      const looms = createLooms({
+        modules: [
+          workerModule({
+            maxAttempts: 1,
+            scheduleToStartTimeoutMs: 60_000,
+            startToCloseTimeoutMs: 60_000,
+          }),
+        ],
+        worker: {
+          dispatchSemantics,
+          dispatch: (task) => {
+            dispatched.push(task)
+
+            if (dispatched.length <= 3) {
+              throw new Error('503 Service Unavailable')
+            }
+          },
+        },
+      })
+
+      const started = await looms.start(workerDefinition, {})
+
+      await waitFor(() => dispatched.length === 4)
+
+      const types = (await looms.getEvents(started.runId)).map((event) => event.type)
+
+      expect(types.filter((type) => type === 'runtime.effect.dispatch.deferred')).toHaveLength(3)
+      expect(types).not.toContain('runtime.effect.retry.scheduled')
+      expect(types).not.toContain('runtime.effect.failed')
+      expect(dispatched.map((task) => task.attempt)).toEqual([1, 1, 1, 1])
+      await looms.stop()
+    },
+  )
+
+  test('a task its transport can never take fails the effect at once', async () => {
+    let calls = 0
 
     const looms = createLooms({
       modules: [
         workerModule({
           maxAttempts: 3,
-          backoffMs: 5,
+          backoffMs: 1,
           scheduleToStartTimeoutMs: 60_000,
           startToCloseTimeoutMs: 60_000,
         }),
       ],
       worker: {
         dispatchSemantics: 'acknowledged',
-        dispatch: (task) => {
-          dispatched.push(task)
-
-          if (dispatched.length === 1) {
-            throw new Error('429 Too Many Requests')
-          }
+        dispatch: () => {
+          calls += 1
+          throw new EffectDispatchRefused({ message: 'over the size limit' })
         },
       },
     })
 
     const started = await looms.start(workerDefinition, {})
 
-    await waitFor(() => dispatched.length === 2)
+    const failed = (await looms.getEvents(started.runId)).find(
+      (event) => event.type === 'runtime.effect.failed',
+    )
 
-    const types = (await looms.getEvents(started.runId)).map((event) => event.type)
-
-    expect(types).toContain('runtime.effect.retry.scheduled')
-    expect(types).not.toContain('runtime.effect.ambiguous')
-    expect(dispatched.map((task) => task.attempt)).toEqual([1, 2])
+    expect(JSON.stringify(failed?.payload)).toContain('over the size limit')
+    expect(calls).toBe(1)
     await looms.stop()
   })
 

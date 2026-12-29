@@ -1,6 +1,12 @@
 import { Clock, Data, Effect, type Types } from 'effect'
 
-import { claimJson, utf8JsonBytes, type BlobStore, type WorkerEffectDefinition } from '@looms/core'
+import {
+  claimJson,
+  EffectDispatchRefused,
+  utf8JsonBytes,
+  type BlobStore,
+  type WorkerEffectDefinition,
+} from '@looms/core'
 import type { EffectWorker, EffectWorkerTask } from '@looms/runtime'
 
 import type { QueueEffectMessage } from './queue-message'
@@ -36,7 +42,8 @@ export class QueueDispatchError extends Data.TaggedError('QueueDispatchError')<{
 
 /**
  * An {@link EffectWorker} that sends each attempt to a Cloudflare Queue. A send the queue rejects
- * (a 429, for one) fails the attempt under the effect's retry policy. A message the queue accepts
+ * (a 429, for one) is sent again later as the same attempt; a producer that knows a message can
+ * never be taken rejects with `EffectDispatchRefused`. A message the queue accepts
  * and later dead-letters is recovered by the effect's schedule-to-start timeout, which every routed
  * effect must set. Cancellation reaches a running attempt through its callback responses, since a
  * queued message cannot be recalled.
@@ -56,9 +63,11 @@ function sendTask(
   task: EffectWorkerTask,
   route: QueueRoute | undefined,
   options: CloudflareQueueWorkerOptions,
-): Effect.Effect<void, QueueDispatchError> {
+): Effect.Effect<void, QueueDispatchError | EffectDispatchRefused> {
   if (!route) {
-    return Effect.fail(new QueueDispatchError({ message: `no queue route handles "${task.type}"` }))
+    return Effect.fail(
+      new EffectDispatchRefused({ message: `no queue route handles "${task.type}"` }),
+    )
   }
 
   return queueMessage(task, options).pipe(
@@ -66,9 +75,11 @@ function sendTask(
       Effect.tryPromise({
         try: () => route.queue.send(message, { contentType: 'json' }),
         catch: (cause) =>
-          new QueueDispatchError({
-            message: `queue send failed: ${cause instanceof Error ? cause.message : String(cause)}`,
-          }),
+          cause instanceof EffectDispatchRefused
+            ? cause
+            : new QueueDispatchError({
+                message: `queue send failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+              }),
       }),
     ),
   )
@@ -77,7 +88,7 @@ function sendTask(
 function queueMessage(
   task: EffectWorkerTask,
   options: CloudflareQueueWorkerOptions,
-): Effect.Effect<QueueEffectMessage, QueueDispatchError> {
+): Effect.Effect<QueueEffectMessage, QueueDispatchError | EffectDispatchRefused> {
   return Effect.flatMap(Clock.currentTimeMillis, (sentAt) => sizedMessage(task, options, sentAt))
 }
 
@@ -85,7 +96,7 @@ function sizedMessage(
   task: EffectWorkerTask,
   options: CloudflareQueueWorkerOptions,
   sentAt: number,
-): Effect.Effect<QueueEffectMessage, QueueDispatchError> {
+): Effect.Effect<QueueEffectMessage, QueueDispatchError | EffectDispatchRefused> {
   const message: Types.Mutable<QueueEffectMessage> = {
     v: 1,
     runId: task.runId,
@@ -132,7 +143,7 @@ function sizedMessage(
 
   if (!blobs) {
     return Effect.fail(
-      new QueueDispatchError({
+      new EffectDispatchRefused({
         message: `the "${task.type}" message is over ${limit} bytes and no blob store is configured`,
       }),
     )

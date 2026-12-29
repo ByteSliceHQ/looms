@@ -18,7 +18,7 @@ import {
   type RunStatusSnapshot,
   type LoomsIds,
 } from '@looms/core'
-import type { Projector } from '@looms/projectors'
+import type { Projector, ProjectorObserver } from '@looms/projectors'
 import {
   defaultAuthorize,
   type Authorize,
@@ -57,7 +57,10 @@ export interface LoomsDurableObjectConfig {
   readonly secretProvider?: SecretProvider
   /** Encrypts what a run holds before it is stored. See `secretSealer`. */
   readonly secretSealer?: SecretSealer
+  /** Each is tried until it succeeds, backing off to once every 5 minutes. */
   readonly projectors?: readonly Projector[]
+  /** Told of every projector failure and of its lag. A host logs from here: nothing else says so. */
+  readonly projectorObserver?: ProjectorObserver
   /** Content-addressed store for event and snapshot JSON over the inline byte limits. */
   readonly blobs?: BlobStore
   readonly snapshotEvery?: number
@@ -157,6 +160,7 @@ export abstract class LoomsDurableObject<Env = unknown> extends DurableObject<En
         // owed should this instance be lost.
         scheduleProjectorRetry: (at) =>
           Effect.andThen(awake.request(at), alarms.scheduleAtEarliest(at)),
+        projectorObserver: config.projectorObserver,
         blobs: config.blobs,
       })
 

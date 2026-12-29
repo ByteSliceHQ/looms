@@ -13,7 +13,11 @@ import {
 import { stringifyJson, type JsonValue } from '@looms/core'
 
 import { processQueueMessage, type QueueConsumerOptions } from './queue-consumer'
-import type { QueueMessageLike } from './queue-message'
+import {
+  readQueueEffectMessage,
+  type QueueEffectMessage,
+  type QueueMessageLike,
+} from './queue-message'
 
 export interface PulledQueueMessage {
   readonly leaseId: string
@@ -54,6 +58,15 @@ export interface QueuePullConsumerOptions extends QueueConsumerOptions {
   readonly source: QueuePullSource
   /** Attempts run at once. Default 8. */
   readonly concurrency?: number
+  /**
+   * Keeps one tenant from holding every slot of a queue that many share. A message whose key
+   * already has `max` attempts running here goes back to the queue for a second or more, and the
+   * slot goes to the next message. A message with no key is never put back.
+   */
+  readonly share?: {
+    readonly key: (task: QueueEffectMessage) => string | undefined
+    readonly max: number
+  }
   /** How long a leased message stays hidden. Acks land long before; default 30 s. */
   readonly visibilityTimeoutMs?: number
   /** The longest wait between pulls that come back empty or fail. Default 5 s. */
@@ -73,6 +86,12 @@ export interface QueuePullConsumer {
 }
 
 const MAX_PULL_BATCH = 100
+
+/**
+ * The longest a message over its share is put back for, so that a long backlog of one tenant is not
+ * all read again every second.
+ */
+const MAX_PUT_BACK_SECONDS = 15
 const MIN_IDLE_MS = 50
 
 /** Lease messages from `source` and run them with the same handlers as {@link queueConsumer}. */
@@ -86,6 +105,45 @@ export function createQueuePullConsumer(options: QueuePullConsumerOptions): Queu
   let inFlight = 0
   let acks: string[] = []
   let retries: QueueLeaseRetry[] = []
+
+  const running = new Map<string, number>()
+
+  const keyOf = (message: PulledQueueMessage): string | undefined => {
+    const task = options.share && readQueueEffectMessage(message)
+
+    return task && options.share?.key(task)
+  }
+
+  /** Takes one of `key`'s places, or says that it has none left. */
+  const takePlace = (key: string | undefined): boolean => {
+    if (key === undefined || options.share === undefined) {
+      return true
+    }
+
+    const taken = running.get(key) ?? 0
+
+    if (taken >= Math.max(1, options.share.max)) {
+      return false
+    }
+
+    running.set(key, taken + 1)
+
+    return true
+  }
+
+  const givePlace = (key: string | undefined) => {
+    if (key === undefined) {
+      return
+    }
+
+    const left = (running.get(key) ?? 0) - 1
+
+    if (left > 0) {
+      running.set(key, left)
+    } else {
+      running.delete(key)
+    }
+  }
 
   const reportError = (error: QueuePullError) => Effect.sync(() => options.onError?.(error))
 
@@ -117,7 +175,7 @@ export function createQueuePullConsumer(options: QueuePullConsumerOptions): Queu
     Effect.raceFirst(effect, Deferred.await(stopping))
 
   const run = Effect.gen(function* () {
-    const running = yield* FiberSet.make<void>()
+    const attempts = yield* FiberSet.make<void>()
 
     const flusher = yield* Effect.forkScoped(
       Effect.forever(Effect.sleep(options.ackIntervalMs ?? 250).pipe(Effect.andThen(flush))),
@@ -143,10 +201,17 @@ export function createQueuePullConsumer(options: QueuePullConsumerOptions): Queu
       backlog = pulled.backlog ?? backlog
 
       for (const message of pulled.messages) {
+        const key = keyOf(message)
+
+        if (!takePlace(key)) {
+          lease(message).retry({ delaySeconds: Math.min(MAX_PUT_BACK_SECONDS, message.attempts) })
+          continue
+        }
+
         inFlight += 1
 
         yield* FiberSet.run(
-          running,
+          attempts,
           Semaphore.withPermits(
             slots,
             1,
@@ -154,6 +219,7 @@ export function createQueuePullConsumer(options: QueuePullConsumerOptions): Queu
             Effect.ensuring(
               Effect.sync(() => {
                 inFlight -= 1
+                givePlace(key)
               }),
             ),
           ),
@@ -168,7 +234,7 @@ export function createQueuePullConsumer(options: QueuePullConsumerOptions): Queu
       }
     }
 
-    yield* FiberSet.awaitEmpty(running)
+    yield* FiberSet.awaitEmpty(attempts)
     yield* Fiber.interrupt(flusher)
     yield* flush
   })

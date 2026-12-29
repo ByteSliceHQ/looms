@@ -357,6 +357,92 @@ describe('projector delivery', () => {
     })
   })
 
+  test('keeps trying through an outage of any length, and delivers in order after it', async () => {
+    const source = await Effect.runPromise(makeMemoryEventStore)
+    await Effect.runPromise(source.append('run_1', [event('run_1', 1)]))
+
+    let time = 0
+    let down = true
+    let tries = 0
+    const seen: number[] = []
+    const observed: string[] = []
+
+    const projector: Projector = {
+      name: 'index',
+      version: '1',
+      project: async (events) => {
+        tries += 1
+
+        if (down) {
+          throw new Error('connection refused')
+        }
+
+        seen.push(...events.map((each) => each.seq))
+      },
+    }
+
+    const delivery = createProjectorDelivery(
+      source,
+      [projector],
+      sqliteProjectorCursorStore(bunSqliteExec(new Database(':memory:'))),
+      { now: () => time, observer: { observe: ({ type }) => void observed.push(type) } },
+    )
+
+    await Effect.runPromise(delivery.deliver('run_1'))
+
+    // An hour of it. Each wait doubles, up to five minutes.
+    while (time < 60 * 60_000) {
+      const due = await Effect.runPromise(delivery.nextDueAt('run_1'))
+
+      expect(due).not.toBeNull()
+      expect((due ?? 0) - time).toBeLessThanOrEqual(5 * 60_000)
+
+      time = due ?? time
+      await Effect.runPromise(delivery.deliver('run_1'))
+    }
+
+    expect(tries).toBeGreaterThan(8)
+    expect(observed).not.toContain('projector.dead-letter')
+
+    await Effect.runPromise(source.append('run_1', [event('run_1', 2)]))
+    down = false
+    time = (await Effect.runPromise(delivery.nextDueAt('run_1'))) ?? time
+    await Effect.runPromise(delivery.deliver('run_1'))
+
+    expect(seen).toEqual([1, 2])
+  })
+
+  test('a run given up on under an earlier limit is owed again without one', async () => {
+    const source = await Effect.runPromise(makeMemoryEventStore)
+    await Effect.runPromise(source.append('run_1', [event('run_1', 1)]))
+    const cursors = sqliteProjectorCursorStore(bunSqliteExec(new Database(':memory:')))
+    let down = true
+    const seen: number[] = []
+
+    const projector: Projector = {
+      name: 'index',
+      version: '1',
+      project: async (events) => {
+        if (down) {
+          throw new Error('connection refused')
+        }
+
+        seen.push(...events.map((each) => each.seq))
+      },
+    }
+
+    const limited = createProjectorDelivery(source, [projector], cursors, { maxAttempts: 1 })
+    await Effect.runPromise(limited.deliver('run_1'))
+    expect(await Effect.runPromise(limited.nextDueAt('run_1'))).toBeNull()
+
+    down = false
+    const unlimited = createProjectorDelivery(source, [projector], cursors)
+    expect(await Effect.runPromise(unlimited.nextDueAt('run_1'))).not.toBeNull()
+    await Effect.runPromise(unlimited.deliver('run_1'))
+
+    expect(seen).toEqual([1])
+  })
+
   test('re-registers a future retry deadline after reconstruction', async () => {
     const source = await Effect.runPromise(makeMemoryEventStore)
     await Effect.runPromise(source.append('run_recover', [event('run_recover', 1)]))

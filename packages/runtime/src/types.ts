@@ -201,11 +201,13 @@ export interface EffectWorker {
   dispatch(task: EffectWorkerTask): void | Promise<void>
   cancel?(task: EffectWorkerTask): void | Promise<void>
   /**
-   * What a rejected `dispatch` means. With `'unacknowledged'` (the default) the task may still have
-   * arrived, so the attempt enters `dispatch_wait` and the host relays the same attempt later
-   * (outbox); workers must treat `(runId, effectId, attempt)` as idempotent. Exhausted relays park
-   * as ambiguous for an operator. With `'acknowledged'` a rejection means the transport refused it,
-   * so the attempt fails under the retry policy. A transport can still lose an accepted message, so
+   * What a rejected `dispatch` means. Either way the attempt enters `dispatch_wait` and the host
+   * relays the same attempt later (outbox), for about an hour, so workers must treat
+   * `(runId, effectId, attempt)` as idempotent. Reject with `EffectDispatchRefused` for a task the
+   * transport can never take, which fails the effect at once. With `'unacknowledged'` (the default)
+   * a rejected task may still have arrived, so exhausted relays park as ambiguous for an operator.
+   * With `'acknowledged'` a rejection means nothing was sent, so exhausted relays fail the effect.
+   * A transport can still lose an accepted message, so
    * every effect such a worker claims must set `retry.scheduleToStartTimeoutMs`, and either
    * `startToCloseTimeoutMs` or `heartbeatTimeoutMs` so a lost terminal callback cannot leave the
    * attempt running forever.
