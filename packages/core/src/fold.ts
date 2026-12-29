@@ -91,6 +91,22 @@ function cloneState(state: RunState): RunState {
   }
 }
 
+/**
+ * Drop launched runs that have already settled. The fold no longer leaves one behind, but a
+ * snapshot saved by a release that did still lists it. Its settlement was processed, so nothing
+ * the child reports again would remove it, and closing the run would ask it to stop forever.
+ */
+export function withoutSettledRuns(state: RunState): RunState {
+  if (state.launchedRuns.length === 0) {
+    return state
+  }
+
+  const processed = new Set(state.processedIdempotencyKeys)
+  const open = state.launchedRuns.filter((run) => !processed.has(childSettledKey(run.runId)))
+
+  return open.length === state.launchedRuns.length ? state : { ...state, launchedRuns: open }
+}
+
 function completeEffect(state: RunState, effectId: string): RunState {
   const completed = state.completedEffectIds ?? []
   const { [effectId]: _completedExecution, ...effectExecutions } = state.effectExecutions ?? {}

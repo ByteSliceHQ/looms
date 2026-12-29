@@ -14,6 +14,7 @@ import {
   summarizeRun,
   trimEventStoreSafely,
   validateInputEffect,
+  withoutSettledRuns,
   type AppendableEvent,
   type AppendResult,
   type ComposedRegistry,
@@ -376,7 +377,7 @@ export function createRuntimeRepository(options: RuntimeRepositoryOptions) {
             })
 
             cursor = {
-              state: validated.state,
+              state: withoutSettledRuns(validated.state),
               seq: snap.value.cursor,
               durableSinceSnapshot: 0,
             }
