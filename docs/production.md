@@ -340,19 +340,23 @@ that an attempt already in progress should stop: a queued dispatch cannot be rec
 and the host recorded nothing.
 
 Callbacks include the same `effectId` and `attempt`. Stale callbacks are ignored.
-A worker with `dispatchSemantics: 'acknowledged'` promises that a rejected
-`dispatch` sent nothing, so the attempt fails under the retry policy. Because its
-transport can still lose a message it accepted, creating a runtime fails unless
-every effect that worker claims sets `retry.scheduleToStartTimeoutMs`.
+A rejected `dispatch` does not cost the effect an attempt: no work was done. The
+attempt enters `dispatch_wait` via `runtime.effect.dispatch.deferred`, then the
+host sends the same attempt again on later wakes with dedicated outbox backoff (not
+the effect's retry policy), up to 30 seconds apart for about an hour. A transport
+that is down for that long delays its runs and does not fail them. Workers must treat
+`(runId, effectId, attempt)` as idempotent: a rejected push may still have arrived,
+so `started` from `dispatch_wait` is accepted.
 
-For **unacknowledged** workers, a rejected `dispatch` does not park as ambiguous.
-The attempt enters `dispatch_wait` via `runtime.effect.dispatch.deferred`, then the
-host retries the same attempt on later wakes with dedicated outbox backoff (not the
-effect's retry policy). Workers must treat `(runId, effectId, attempt)` as
-idempotent — a rejected push may still have arrived, so `started` from
-`dispatch_wait` is accepted. After many deferred tries the host parks as
-`ambiguous` for an operator. Prefer `dispatchSemantics: 'acknowledged'`
-(Cloudflare Queues) when the transport can promise a reject sent nothing.
+Reject with `EffectDispatchRefused` for a task the transport can never take, such as
+one over its size limit. The effect fails at once.
+
+`dispatchSemantics` says what is known once the host gives up. `'acknowledged'`
+(Cloudflare Queues) promises that a rejected `dispatch` sent nothing, so the effect
+fails. With `'unacknowledged'`, the default, the task may have arrived, so the attempt
+parks as `ambiguous` for an operator. An acknowledged transport can still lose a
+message it accepted, so creating a runtime fails unless every effect that worker
+claims sets `retry.scheduleToStartTimeoutMs`.
 
 `ambiguous` remains for misconfiguration (no worker), cancellation acknowledgement
 timeouts, and exhausted dispatch relays. Use `retryEffect` or
@@ -433,7 +437,13 @@ process.once('SIGTERM', () => consumer.stop())
 - A message that cannot start yet is retried by the queue with backoff. One that
   never starts lands in the dead-letter queue, and the schedule-to-start timeout
   schedules a new attempt.
-- A queue send that fails, such as a 429, fails the attempt under the retry policy.
+- A queue send that fails, such as a 429, is sent again later as the same attempt.
+- A finished attempt that cannot reach the host keeps reporting for ten minutes, so a
+  deploy or a short outage does not run its work twice. A report the host refuses with a
+  4xx is not sent again.
+- `share: { key, max }` keeps one tenant from holding every slot of a queue many share. A
+  message whose key already has `max` attempts running in this process goes back to the
+  queue for a second or more. Its deliveries count, so give the queue enough retries.
 - The pull consumer batches acks, backs off while the queue is empty or the API
   errors, and reports `backlog()` from Cloudflare's `message_backlog_count`.
   `stop()` stops pulling, waits for running attempts, and sends the last acks.
@@ -452,8 +462,13 @@ process.once('SIGTERM', () => consumer.stop())
 - `runtime.effectPlacements` is the in-process placement map (`local` or `worker`).
 - `recoverDeadlines` and `POST /operations/deadlines/rescan` enumerate all runs
   and restore durable timer/effect scheduling after startup or repair.
-- Projector delivery exposes `inspect`, `requeue`, and `recover`. Requeue is the
-  explicit reset for dead-lettered work.
+- A projector that fails is tried until it succeeds, waiting up to five minutes between
+  tries. `projectorObserver` on `LoomsDurableObject` (`observer` on
+  `createProjectorDelivery`) is told of every failure, with how far behind it is. Log it:
+  nothing else says that a projector is stuck.
+- Set `maxAttempts` on `createProjectorDelivery` to give up instead. Projector delivery
+  exposes `inspect`, `requeue`, and `recover`. Requeue is the explicit reset for
+  dead-lettered work.
 
 Every HTTP route except `GET /health` passes through the `authorize(request,
 route)` hook given to `createLooms`, `createLocalActorHost`, or

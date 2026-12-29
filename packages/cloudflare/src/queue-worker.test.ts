@@ -494,7 +494,7 @@ describe('Cloudflare Queues effect transport', () => {
     await looms.stop()
   })
 
-  test('a send the queue rejects is retried with backoff', async () => {
+  test('a send the queue rejects is sent again as the same attempt', async () => {
     let rejected = 0
 
     const { looms, queue, sent } = harness({
@@ -519,9 +519,9 @@ describe('Cloudflare Queues effect transport', () => {
 
     const types = await eventTypes(looms, started.runId)
 
-    expect(types).toContain('runtime.effect.retry.scheduled')
-    expect(types).not.toContain('runtime.effect.ambiguous')
-    expect(sent.map((message) => message.attempt)).toEqual([1, 2])
+    expect(types).toContain('runtime.effect.dispatch.deferred')
+    expect(types).not.toContain('runtime.effect.retry.scheduled')
+    expect(sent.map((message) => message.attempt)).toEqual([1, 1])
     await looms.stop()
   })
 
@@ -594,6 +594,144 @@ describe('Cloudflare Queues effect transport', () => {
     expect(sent).toHaveLength(1)
     await looms.stop()
   })
+
+  test('a finished attempt keeps reporting through an outage of the host, and runs once', async () => {
+    const { looms, queue, callbacks } = harness()
+    const started = await looms.start(definition, null)
+    let ran = 0
+    let refused = 0
+
+    await queueConsumer({
+      callbacks: {
+        workerSecrets: (runId, attempt) => callbacks.workerSecrets(runId, attempt),
+        workerCallback: (runId, input) => {
+          // More tries than the five that were made in half a second.
+          if (input.kind === 'complete' && refused < 6) {
+            refused += 1
+
+            return Promise.reject(new Error('fetch failed'))
+          }
+
+          return callbacks.workerCallback(runId, input)
+        },
+      },
+      handlers: {
+        'sandbox.exec': (task, ctx) => {
+          ran += 1
+
+          return done(task, ctx)
+        },
+      },
+    })(await Effect.runPromise(queue.batch()))
+
+    expect(refused).toBe(6)
+    expect(ran).toBe(1)
+    expect(await status(looms, started.runId)).toBe('completed')
+    await looms.stop()
+  }, 15_000)
+
+  test('a report the host refuses is not sent again', async () => {
+    const { looms, queue, callbacks } = harness()
+    await looms.start(definition, null)
+    let reports = 0
+
+    await queueConsumer({
+      callbacks: {
+        workerSecrets: (runId, attempt) => callbacks.workerSecrets(runId, attempt),
+        workerCallback: (runId, input) => {
+          if (input.kind !== 'complete') {
+            return callbacks.workerCallback(runId, input)
+          }
+
+          reports += 1
+
+          return Promise.reject(Object.assign(new Error('not an event'), { status: 400 }))
+        },
+      },
+      handlers: { 'sandbox.exec': done },
+    })(await Effect.runPromise(queue.batch()))
+
+    expect(reports).toBe(1)
+    await looms.stop()
+  })
+
+  test('an attempt waits for its secrets while the host cannot be reached', async () => {
+    const { looms, queue, callbacks } = harness()
+    const started = await looms.start(definition, null)
+    let asked = 0
+
+    await queueConsumer({
+      callbacks: {
+        workerCallback: (runId, input) => callbacks.workerCallback(runId, input),
+        workerSecrets: (runId, attempt) => {
+          asked += 1
+
+          return asked < 3
+            ? Promise.reject(new Error('fetch failed'))
+            : callbacks.workerSecrets(runId, attempt)
+        },
+      },
+      handlers: { 'sandbox.exec': done },
+    })(await Effect.runPromise(queue.batch()))
+
+    expect(await status(looms, started.runId)).toBe('completed')
+    await looms.stop()
+  })
+
+  test('one tenant cannot hold every slot of a shared queue', async () => {
+    const { looms, queue, callbacks } = harness()
+    const gate = Promise.withResolvers<void>()
+    const running: string[] = []
+
+    const begin = (tenant: string) => looms.start(definition, null, { attributes: { tenant } })
+
+    const busy = [
+      await begin('busy'),
+      await begin('busy'),
+      await begin('busy'),
+      await begin('busy'),
+    ]
+
+    const quiet = await begin('quiet')
+
+    const consumer = createQueuePullConsumer({
+      source: queue,
+      callbacks,
+      concurrency: 3,
+      share: { key: (task) => task.attributes?.tenant, max: 2 },
+      handlers: {
+        'sandbox.exec': async (task, ctx) => {
+          running.push(task.attributes?.tenant ?? '')
+
+          if (task.attributes?.tenant === 'busy') {
+            await gate.promise
+          }
+
+          return done(task, ctx)
+        },
+      },
+    })
+
+    // The quiet tenant's was sent last, and runs while the busy one has work running and waiting.
+    await waitFor(async () => (await status(looms, quiet.runId)) === 'completed')
+
+    expect(running.toSorted()).toEqual(['busy', 'busy', 'quiet'])
+
+    gate.resolve()
+
+    // What was put back is taken again once the tenant has a place.
+    await waitFor(
+      async () =>
+        (await Promise.all(busy.map((run) => status(looms, run.runId)))).every(
+          (each) => each === 'completed',
+        ),
+      8_000,
+    )
+
+    await consumer.stop()
+    expect(queue.deadLetters()).toHaveLength(0)
+    await looms.stop()
+  }, 15_000)
 
   test('stop lets running attempts finish, sends their acks, and pulls nothing more', async () => {
     const { looms, queue, callbacks } = harness()

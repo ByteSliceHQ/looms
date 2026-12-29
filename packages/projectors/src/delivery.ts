@@ -72,7 +72,13 @@ export type ProjectorDeliveryFailure = ProjectorCursorError | EventStoreError
 export interface ProjectorDeliveryOptions {
   readonly batchSize?: number
   readonly initialRetryMs?: number
+  /** The longest wait between tries. Default 5 minutes. */
   readonly maxRetryMs?: number
+  /**
+   * Give up on a run's projector after this many failures in a row, until `requeue`. Left out, it
+   * is tried until it succeeds: an outage longer than the limit would otherwise end projection for
+   * every run that appended during it, and nothing would say so.
+   */
   readonly maxAttempts?: number
   readonly now?: () => number
   readonly scheduleRetry?: (at: number) => Effect.Effect<void>
@@ -160,13 +166,17 @@ export function createProjectorDelivery(
 ): ProjectorDelivery {
   const batchSize = options.batchSize ?? 100
   const initialRetryMs = options.initialRetryMs ?? 1_000
-  const maxRetryMs = options.maxRetryMs ?? 60_000
-  const maxAttempts = options.maxAttempts ?? 8
+  const maxRetryMs = options.maxRetryMs ?? 5 * 60_000
+  const maxAttempts = options.maxAttempts ?? Number.POSITIVE_INFINITY
   const now = options.now ?? Date.now
   const initialized = new Map<string, Promise<void>>()
   const exclusive = new Map<string, Semaphore.Semaphore>()
   /** Deliveries waiting for the one in progress, by the same key. */
   const waiting = new Map<string, Deferred.Deferred<void, ProjectorDeliveryFailure>>()
+
+  /** Dead-lettered under a limit this host still has. Without one, an earlier limit's is owed again. */
+  const givenUp = (status: ProjectorDeliveryStatus): boolean =>
+    status.state === 'dead-letter' && Number.isFinite(maxAttempts)
 
   const observe = (event: ProjectorObservation): void => {
     try {
@@ -246,7 +256,7 @@ export function createProjectorDelivery(
       const currentTime = now()
 
       if (
-        status.state === 'dead-letter' ||
+        givenUp(status) ||
         (!force && status.nextRetryAt !== null && status.nextRetryAt > currentTime)
       ) {
         return
@@ -446,7 +456,7 @@ export function createProjectorDelivery(
         const deadlines = yield* Effect.forEach(projectors, (projector) =>
           cursors.get(runId, projector).pipe(
             Effect.map((status) => {
-              if (status.state === 'dead-letter') {
+              if (givenUp(status)) {
                 return null
               }
 

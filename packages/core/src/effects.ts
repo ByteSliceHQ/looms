@@ -749,3 +749,12 @@ export function invoke(
 
   return effect
 }
+
+/**
+ * What an `EffectWorker.dispatch` rejects with when its transport can never take the task, such as
+ * one that is over its size limit. The effect fails at once. Any other rejection is taken as an
+ * outage, and the same attempt is sent again later.
+ */
+export class EffectDispatchRefused extends Data.TaggedError('EffectDispatchRefused')<{
+  readonly message: string
+}> {}

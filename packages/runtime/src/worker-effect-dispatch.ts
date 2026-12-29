@@ -3,6 +3,7 @@ import { Effect, Predicate } from 'effect'
 import {
   createEvent,
   deferredUntil,
+  EffectDispatchRefused,
   isPrimitiveEffect,
   type ComposedRegistry,
   type EffectDefinition,
@@ -20,8 +21,11 @@ import { workerTask } from './helpers'
 import { planAttemptFailure, retryBackoff } from './retry-policy'
 import type { EffectWorker, EffectWorkerTask } from './types'
 
-/** Caps how many times one attempt's unacknowledged dispatch can be deferred before parking as ambiguous. */
-export const DEFAULT_MAX_WORKER_DISPATCH_DEFERRALS = 32
+/**
+ * How many times one attempt is sent before the host gives up on its transport. With the backoff
+ * below that is about an hour, so an outage a person is woken for does not fail the run.
+ */
+export const DEFAULT_MAX_WORKER_DISPATCH_DEFERRALS = 128
 
 const DISPATCH_BACKOFF: RetryPolicy = {
   maxAttempts: DEFAULT_MAX_WORKER_DISPATCH_DEFERRALS,
@@ -239,12 +243,13 @@ function withinInFlightLimit(
 /**
  * Hand a planned attempt to the worker.
  *
- * - **acknowledged** reject: nothing was sent → fail under the retry policy.
- * - **unacknowledged** reject: enter `dispatch_wait` (`runtime.effect.dispatch.deferred`) and the
- *   wake engine retries later with dedicated outbox backoff. After
- *   {@link DEFAULT_MAX_WORKER_DISPATCH_DEFERRALS} tries, park as ambiguous for an operator.
- *   Workers must treat `(runId, effectId, attempt)` as idempotent — a rejected push may still have
- *   arrived, so a later `started` from `dispatch_wait` is accepted.
+ * - A reject enters `dispatch_wait` (`runtime.effect.dispatch.deferred`) and the wake engine sends
+ *   the same attempt later with dedicated outbox backoff. No work was done, so it costs the effect
+ *   none of its attempts. Workers must treat `(runId, effectId, attempt)` as idempotent: a rejected
+ *   push may still have arrived, so a later `started` from `dispatch_wait` is accepted.
+ * - After {@link DEFAULT_MAX_WORKER_DISPATCH_DEFERRALS} tries an **acknowledged** worker's effect
+ *   fails, since nothing was sent. An **unacknowledged** one parks as ambiguous for an operator.
+ * - {@link EffectDispatchRefused}: the transport can never take the task → fail at once.
  * - Missing worker: ambiguous (misconfiguration).
  */
 export function dispatchWorkerEffect(
@@ -285,6 +290,20 @@ export function dispatchWorkerEffect(
       { ids },
     )
 
+  /** Fails the effect whatever attempts it has left: another would meet the same transport. */
+  const failed = (error: string) =>
+    planAttemptFailure({
+      ids,
+      runId,
+      item: plan.item,
+      attempt: plan.attempt,
+      error,
+      now,
+      retry: plan.retry,
+      origin: { type: 'system' },
+      nonRetryable: true,
+    }).event
+
   if (!worker) {
     return Effect.succeed(
       ambiguous(`no effect worker is configured for "${plan.item.effect.type}"`),
@@ -294,29 +313,24 @@ export function dispatchWorkerEffect(
   return Effect.tryPromise({
     try: () => Promise.resolve(worker.dispatch(plan.task)),
     catch: (cause) =>
-      new RuntimeExecutionError(cause instanceof Error ? cause.message : String(cause)),
+      Predicate.isTagged(cause, 'EffectDispatchRefused') && cause instanceof Error
+        ? new EffectDispatchRefused({ message: cause.message })
+        : new RuntimeExecutionError(cause instanceof Error ? cause.message : String(cause)),
   }).pipe(
     Effect.match({
       onFailure: (error) => {
-        if (worker.dispatchSemantics === 'acknowledged') {
-          return planAttemptFailure({
-            ids: ids,
-            runId,
-            item: plan.item,
-            attempt: plan.attempt,
-            error: `worker dispatch failed: ${error.message}`,
-            now,
-            retry: plan.retry,
-            origin: { type: 'system' },
-          }).event
+        if (error instanceof EffectDispatchRefused) {
+          return failed(`worker dispatch refused: ${error.message}`)
         }
 
         const maxDeferrals = options.maxDispatchDeferrals ?? DEFAULT_MAX_WORKER_DISPATCH_DEFERRALS
 
         if (plan.dispatchTry >= maxDeferrals) {
-          return ambiguous(
-            `worker dispatch relay exhausted after ${plan.dispatchTry} tries: ${error.message}`,
-          )
+          const exhausted = `worker dispatch relay exhausted after ${plan.dispatchTry} tries: ${error.message}`
+
+          return worker.dispatchSemantics === 'acknowledged'
+            ? failed(exhausted)
+            : ambiguous(exhausted)
         }
 
         return createEvent(

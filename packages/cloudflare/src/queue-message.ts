@@ -79,7 +79,9 @@ export interface QueueMessageLike {
 }
 
 /** `undefined` unless the body is a version 1 message with exactly one of `input` and `inputRef`. */
-export function readQueueEffectMessage(message: QueueMessageLike): QueueEffectMessage | undefined {
+export function readQueueEffectMessage(
+  message: Pick<QueueMessageLike, 'body'>,
+): QueueEffectMessage | undefined {
   return Option.match(decodeMessage(message.body), {
     onNone: () => undefined,
     onSome: ({ inputRef, ...decoded }) => {

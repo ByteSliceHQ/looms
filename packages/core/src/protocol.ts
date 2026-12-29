@@ -177,7 +177,7 @@ export const protocolCatalog = defineEventCatalog('runtime', {
     error: Schema.String,
   }),
   /**
-   * Unacknowledged worker.dispatch rejected. The attempt enters `dispatch_wait` (same attempt,
+   * worker.dispatch rejected. The attempt enters `dispatch_wait` (same attempt,
    * outbox backoff) until the host relays again or parks as ambiguous.
    */
   'effect.dispatch.deferred': Schema.Struct({

@@ -40,9 +40,11 @@ import { consumeSseStreamEffect, eventsFromSseData, sseFrames } from './sse'
 class LoomsClientError extends Data.TaggedError('LoomsClientError')<{
   readonly cause?: unknown
   readonly message: string
+  /** The host's answer, when it gave one. */
+  readonly status?: number
 }> {
-  constructor(message: string, cause?: unknown) {
-    super({ cause, message })
+  constructor(message: string, cause?: unknown, status?: number) {
+    super({ cause, message, status })
     this.name = 'LoomsClientError'
   }
 }
@@ -228,7 +230,7 @@ export function createLoomsClient<const Fields extends RunAttributeFields = RunA
 
         if (!res.ok) {
           const body = yield* Effect.promise(() => res.text())
-          return yield* new LoomsClientError(body || `HTTP ${res.status}`)
+          return yield* new LoomsClientError(body || `HTTP ${res.status}`, undefined, res.status)
         }
 
         const body = yield* Effect.promise(() => res.json())

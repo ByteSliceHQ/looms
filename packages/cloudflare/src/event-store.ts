@@ -8,11 +8,14 @@ import {
   withProjectors,
   type Projector,
   type ProjectorDelivery,
+  type ProjectorObserver,
 } from '@looms/projectors'
 
 export interface DurableObjectStoreOptions {
   readonly projectors?: readonly Projector[]
   readonly scheduleProjectorRetry?: (at: number) => Effect.Effect<void>
+  /** Told when a projector falls behind, fails and is tried again. */
+  readonly projectorObserver?: ProjectorObserver
   /** Offloads oversized event and snapshot JSON. See `withBlobOffload`. */
   readonly blobs?: BlobStore
 }
@@ -49,7 +52,7 @@ export function durableObjectEventStore(
       store,
       options.projectors,
       sqliteProjectorCursorStore(exec),
-      { scheduleRetry: options.scheduleProjectorRetry },
+      { scheduleRetry: options.scheduleProjectorRetry, observer: options.projectorObserver },
     )
 
     const wrapped = withProjectors(store, options.projectors, {

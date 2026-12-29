@@ -1,4 +1,4 @@
-import { Data, Effect } from 'effect'
+import { Data, Duration, Effect, Predicate, Schedule } from 'effect'
 
 import {
   effectAttempt,
@@ -105,7 +105,37 @@ export interface QueueBatchLike {
   readonly messages: ReadonlyArray<QueueMessageLike>
 }
 
-class CallbackError extends Data.TaggedError('CallbackError')<{ readonly message: string }> {}
+class CallbackError extends Data.TaggedError('CallbackError')<{
+  readonly message: string
+  /** Whether asking again may be answered: the host was not reached, or could not answer then. */
+  readonly transient: boolean
+}> {}
+
+/** Waits between tries of a callback: 50 ms at first, doubling to 5 s. */
+const callbackBackoff = Schedule.min([
+  Schedule.exponential(Duration.millis(50)),
+  Schedule.spaced(Duration.seconds(5)),
+])
+
+/**
+ * How long a finished attempt keeps trying to say so. The work is done, and an attempt that is
+ * never heard from is run again, so this outlasts a deploy or a short outage of the host.
+ */
+const REPORT_FOR = Duration.minutes(10)
+
+/** How long an attempt waits to be given its secrets: it has sent no heartbeat yet. */
+const SECRETS_FOR = Duration.seconds(30)
+
+const persist = <A>(
+  effect: Effect.Effect<A, CallbackError>,
+  duration: Duration.Duration,
+): Effect.Effect<A, CallbackError> =>
+  effect.pipe(
+    Effect.retry({
+      schedule: Schedule.max([callbackBackoff, Schedule.during(duration)]),
+      while: (error) => error.transient,
+    }),
+  )
 
 /**
  * Run one delivery. The message is acked as soon as Looms accepts `started`, and Looms owns every
@@ -173,26 +203,26 @@ function runAttempt(
     controller.abort()
   }
 
-  const report = (input: WorkerCallbackInput): Effect.Effect<void> => {
-    const send = (remaining: number): Effect.Effect<void> =>
-      callback(() => options.callbacks.workerCallback(task.runId, input)).pipe(
-        Effect.asVoid,
-        Effect.catch(() =>
-          remaining <= 0
-            ? Effect.logWarning(
-                `[@looms/cloudflare] lost terminal worker callback for ${task.runId} ${attempt.effectId} attempt ${attempt.attempt}`,
-              ).pipe(Effect.asVoid)
-            : Effect.sleep(50 * (5 - remaining)).pipe(Effect.andThen(send(remaining - 1))),
+  const report = (input: WorkerCallbackInput): Effect.Effect<void> =>
+    persist(
+      callback(() => options.callbacks.workerCallback(task.runId, input)),
+      REPORT_FOR,
+    ).pipe(
+      Effect.asVoid,
+      Effect.catch((error) =>
+        Effect.logWarning(
+          `[@looms/cloudflare] lost terminal worker callback for ${task.runId} ${attempt.effectId} attempt ${attempt.attempt}: ${error.message}`,
         ),
-      )
-
-    return send(4)
-  }
+      ),
+    )
 
   const emitted: EventInput[] = []
 
   const loadSecrets = () =>
-    callback(() => options.callbacks.workerSecrets(task.runId, attempt)).pipe(
+    persist(
+      callback(() => options.callbacks.workerSecrets(task.runId, attempt)),
+      SECRETS_FOR,
+    ).pipe(
       Effect.flatMap((result) => {
         if (result.status === 'accepted') {
           return Effect.succeed(result.secrets)
@@ -216,7 +246,7 @@ function runAttempt(
         )
       }),
       Effect.catchTag('CallbackError', (error) =>
-        Effect.fail(new QueueTaskError({ message: error.message, nonRetryable: true })),
+        Effect.fail(new QueueTaskError({ message: error.message, nonRetryable: !error.transient })),
       ),
     )
 
@@ -331,8 +361,19 @@ function callback<A>(call: () => Promise<A>): Effect.Effect<A, CallbackError> {
   return Effect.tryPromise({
     try: call,
     catch: (cause) =>
-      new CallbackError({ message: cause instanceof Error ? cause.message : String(cause) }),
+      new CallbackError({
+        message: cause instanceof Error ? cause.message : String(cause),
+        transient: isTransient(cause),
+      }),
   })
+}
+
+/** A host that answered 4xx says the same next time, unless it said to ask later. */
+function isTransient(cause: unknown): boolean {
+  const status =
+    Predicate.hasProperty(cause, 'status') && Predicate.isNumber(cause.status) ? cause.status : 500
+
+  return status >= 500 || status === 408 || status === 429
 }
 
 /** Seconds before the queue redelivers a message that could not start: 1, 2, 4, ... up to 60. */

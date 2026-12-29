@@ -67,8 +67,8 @@ export interface EffectExecutionRecord {
   heartbeatDetails: JsonValue | null
   lastError: string | null
   /**
-   * How many times the host deferred an unacknowledged worker.dispatch for this attempt.
-   * Used for outbox backoff; ignored for local and acknowledged-worker paths.
+   * How many times the host deferred a rejected worker.dispatch for this attempt. Used for outbox
+   * backoff; ignored for local effects.
    */
   dispatchTry: number
 }
