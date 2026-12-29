@@ -1,6 +1,6 @@
 {
   "name": "@swirls/looms",
-  "version": "0.43.4",
+  "version": "0.43.5",
   "description": "Pluggable event-sourced runtime for durable agents and workflows",
   "homepage": "https://github.com/ByteSliceHQ/looms#readme",
   "bugs": {
