@@ -47,10 +47,17 @@ function earliest(...deadlines: readonly (number | null | undefined)[]): number 
  *
  * An alarm that is already set for the right time is left alone, unless that time has passed: it is
  * then set again, so a run whose alarm the platform lost recovers on its next write or request.
+ *
+ * `firedFor` reads the time the last alarm to fire was set for. No alarm is set for that time or
+ * before it. The platform keeps a fired alarm's time in storage until its handler returns, and
+ * takes setting the same time again as no change: `getAlarm` then reports an alarm that never fires,
+ * or fires up to a minute late. A time gone by counts as now, which is the same time whenever the
+ * alarm fired on the millisecond.
  */
 export function durableObjectAlarms(
   storage: AlarmStorage,
   additionalDeadline?: () => Effect.Effect<number | null>,
+  firedFor?: () => number | null,
 ): DurableObjectAlarms {
   // `undefined` until the runtime reports a deadline.
   let runtimeDeadline: number | null | undefined
@@ -90,7 +97,7 @@ export function durableObjectAlarms(
         // earlier.
         const preserved = runtimeDeadline === undefined ? current : null
 
-        const desired = earliest(
+        const asked = earliest(
           runtimeDeadline,
           livenessDeadline,
           additional,
@@ -98,6 +105,9 @@ export function durableObjectAlarms(
           inherited,
           preserved,
         )
+
+        const fired = firedFor?.() ?? null
+        const desired = asked === null || fired === null ? asked : Math.max(asked, fired + 1)
 
         if (desired === current) {
           const now = yield* Clock.currentTimeMillis

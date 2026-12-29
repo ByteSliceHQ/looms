@@ -1,5 +1,5 @@
 import { Database } from 'bun:sqlite'
-import { describe, expect, mock, setSystemTime, test } from 'bun:test'
+import { afterEach, describe, expect, mock, setSystemTime, test } from 'bun:test'
 
 import { Effect, Schema } from 'effect'
 
@@ -50,7 +50,7 @@ const { deleteTerminalRunStorage, ProjectorCoverageError, RunNotTerminalError } 
 
 const { durableObjectEventStore } = await import('./event-store')
 const { routeToDurableObject } = await import('./router')
-import type { AlarmStorage } from './alarm-scheduler'
+import type { AlarmStorage, DurableObjectAlarms } from './alarm-scheduler'
 import type { LoomsDurableObjectConfig } from './durable-object'
 
 const decodeHealth = Schema.decodeUnknownSync(Schema.Struct({ ok: Schema.Boolean }))
@@ -83,6 +83,50 @@ function fakeAlarmStorage(initial: number | null): FakeAlarmStorage {
     deleteAlarm: async () => {
       alarm = null
     },
+  }
+}
+
+interface PlatformAlarmStorage extends AlarmStorage {
+  /** When the platform will fire next, which is not always what `getAlarm` reports. */
+  pending(): number | null
+  /** Runs `handler` as the pending alarm. */
+  fire(handler: () => Promise<void>): Promise<void>
+}
+
+/**
+ * Alarm storage as the platform keeps it. While a handler runs, the time of its alarm stays stored
+ * and `getAlarm` reads as empty until the handler sets one. A time gone by means now. Setting the
+ * time already stored writes nothing, so a handler that sets its own alarm's time leaves
+ * `getAlarm` reporting an alarm that never fires.
+ */
+function platformAlarmStorage(): PlatformAlarmStorage {
+  let stored: number | null = null
+  let pending: number | null = null
+  let unsetByHandler = false
+
+  const store = (at: number | null) => {
+    unsetByHandler = false
+
+    if (at !== stored) {
+      stored = at
+      pending = at
+    }
+  }
+
+  return {
+    pending: () => pending,
+    fire: async (handler) => {
+      pending = null
+      unsetByHandler = true
+      await handler()
+
+      if (unsetByHandler) {
+        store(null)
+      }
+    },
+    getAlarm: async () => (unsetByHandler ? null : stored),
+    setAlarm: async (at) => store(Math.max(+at, Date.now())),
+    deleteAlarm: async () => store(null),
   }
 }
 
@@ -209,6 +253,52 @@ describe('@looms/cloudflare', () => {
     await Effect.runPromise(alarms.scheduleAtEarliest(future + 1_000))
     expect(storage.sets).toEqual([])
     expect(storage.current()).toBe(future)
+  })
+
+  describe('an alarm set while one runs', () => {
+    const due = new Date('2026-12-28T21:00:54.002Z').getTime()
+
+    /** What is pending after an alarm due at `due`, running at `now`, has set what `set` asks. */
+    const pendingAfter = async (
+      now: number,
+      set: (alarms: DurableObjectAlarms) => Effect.Effect<void>,
+    ) => {
+      const storage = platformAlarmStorage()
+      const alarms = durableObjectAlarms(storage, undefined, () => due)
+
+      setSystemTime(now)
+      await storage.setAlarm(due)
+      await storage.fire(() => Effect.runPromise(Effect.andThen(alarms.fired, set(alarms))))
+
+      return storage.pending()
+    }
+
+    afterEach(() => setSystemTime())
+
+    test('for now is kept apart from the one that is running', async () => {
+      expect(await pendingAfter(due, (alarms) => alarms.scheduleAtEarliest(due))).toBe(due + 1)
+    })
+
+    test('for a time gone by is kept apart too', async () => {
+      const past = due - 5_000
+      expect(await pendingAfter(due, (alarms) => alarms.scheduleAtEarliest(past))).toBe(due + 1)
+    })
+
+    test('for the deadline it fired just ahead of is kept apart too', async () => {
+      const ahead = due - 1
+
+      expect(await pendingAfter(ahead, ({ scheduler }) => scheduler.schedule('run_1', due))).toBe(
+        due + 1,
+      )
+    })
+
+    test('for later is left as asked', async () => {
+      const later = due + 1_000
+
+      expect(await pendingAfter(due, ({ scheduler }) => scheduler.schedule('run_1', later))).toBe(
+        later,
+      )
+    })
   })
 
   test('routeToDurableObject handles health and rejects global runs listing', async () => {
@@ -1483,6 +1573,81 @@ describe('delivery while an alarm is running', () => {
 })
 
 describe('a wake owed by an alarm', () => {
+  test('is not lost when the alarm that sets it fired on the same millisecond', async () => {
+    const runId = 'run_same_millisecond'
+    const start = new Date('2026-12-28T20:59:54.002Z').getTime()
+    const first = start + 60_000
+    const second = first + 1_000
+
+    const module = defineRuntimeModule({
+      namespace: 'twice',
+      protocolVersion: '1.0.0',
+      threads: {
+        'twice-job': defineThread<{ fired: number }>({
+          kind: 'twice-job',
+          initialState: () => ({ fired: 0 }),
+          step: (state, event) =>
+            event.type === 'runtime.timer.fired' ? { fired: state.fired + 1 } : state,
+          effects: (state) =>
+            state.fired === 2
+              ? [complete({ ok: true })]
+              : [
+                  wait({ waitId: 'first', on: { timerAt: first } }),
+                  wait({ waitId: 'second', on: { timerAt: second } }),
+                ],
+        }),
+      },
+      definitions: [{ kind: 'twice-job', name: 'twice-job', version: 'v1', input: Schema.Null }],
+    })
+
+    class TwiceObject extends LoomsDurableObject {
+      override configure(): LoomsDurableObjectConfig {
+        // Every append asks for the alarm to deliver now, the running alarm's own time, and that is
+        // still owed when the wake parks.
+        return {
+          modules: [module],
+          projectors: [{ name: 'relay', version: '1', project: () => Bun.sleep(20) }],
+        }
+      }
+    }
+
+    const alarms = platformAlarmStorage()
+
+    const storage = { ...sqliteStorage(), ...alarms }
+
+    // SAFETY: the test stands in for a Durable Object state.
+    // @ts-expect-error fake Durable Object state
+    const object = new TwiceObject(objectContext(runId, storage), {})
+
+    /** Fires alarms as the platform does, each on the millisecond it is due, until none is set. */
+    const fireAll = async () => {
+      for (let count = 0; count < 100; count += 1) {
+        const at = alarms.pending()
+
+        if (at === null) {
+          return
+        }
+
+        setSystemTime(Math.max(at, Date.now()))
+        await alarms.fire(() => object.alarm({ scheduledTime: at, isRetry: false, retryCount: 0 }))
+        // The clock stands still, but deliveries take real time.
+        await Bun.sleep(5)
+      }
+
+      throw new Error('alarms kept being set')
+    }
+
+    setSystemTime(start)
+
+    try {
+      await object.launch({ runId, kind: 'twice-job', definitionName: 'twice-job' })
+      await fireAll()
+      expect((await object.getRun()).status).toBe('completed')
+    } finally {
+      setSystemTime()
+    }
+  })
+
   test('survives an object rebuilt by a request before the alarm fires', async () => {
     const runId = 'run_owed_wake'
     // A deadline in run state long after the wake the signal asks for.
