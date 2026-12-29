@@ -352,7 +352,7 @@ Reject with `EffectDispatchRefused` for a task the transport can never take, suc
 one over its size limit. The effect fails at once.
 
 `dispatchSemantics` says what is known once the host gives up. `'acknowledged'`
-(Cloudflare Queues) promises that a rejected `dispatch` sent nothing, so the effect
+(Cloudflare Queues) takes the task as never sent once every send has failed, so the effect
 fails. With `'unacknowledged'`, the default, the task may have arrived, so the attempt
 parks as `ambiguous` for an operator. An acknowledged transport can still lose a
 message it accepted, so creating a runtime fails unless every effect that worker
@@ -437,7 +437,9 @@ process.once('SIGTERM', () => consumer.stop())
 - A message that cannot start yet is retried by the queue with backoff. One that
   never starts lands in the dead-letter queue, and the schedule-to-start timeout
   schedules a new attempt.
-- A queue send that fails, such as a 429, is sent again later as the same attempt.
+- A queue send that fails, such as a 429, is sent again later as the same attempt. So is one
+  the queue has not answered within 15 seconds (`sendTimeoutMs`). That one may still have
+  arrived, and the second copy is then a duplicate delivery.
 - A finished attempt that cannot reach the host keeps reporting for ten minutes, so a
   deploy or a short outage does not run its work twice. A report the host refuses with a
   4xx is not sent again.

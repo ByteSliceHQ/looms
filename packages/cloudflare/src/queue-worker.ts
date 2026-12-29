@@ -14,6 +14,12 @@ import type { QueueEffectMessage } from './queue-message'
 /** Leaves room under Cloudflare's 128 KB message limit. */
 export const DEFAULT_MAX_QUEUE_MESSAGE_BYTES = 100_000
 
+/**
+ * A queue answers a send well within a second. This is longer than the ten seconds a producer
+ * usually gives its own requests, so that one which says why it failed is heard first.
+ */
+export const DEFAULT_QUEUE_SEND_TIMEOUT_MS = 15_000
+
 /** A Cloudflare Queue producer binding, or anything that sends the same way. */
 export interface QueueProducer {
   send(message: QueueEffectMessage, options?: { readonly contentType?: 'json' }): Promise<void>
@@ -34,6 +40,12 @@ export interface CloudflareQueueWorkerOptions {
   /** Holds an input that would push a message past `maxMessageBytes`. Without it, that dispatch fails. */
   readonly blobs?: BlobStore
   readonly maxMessageBytes?: number
+  /**
+   * How long one send may go unanswered, in milliseconds, before it counts as failed and is made
+   * again. Without a limit, a send that never answers holds up the whole run: a Durable Object
+   * waits for it until the platform ends the alarm, after 15 minutes. Default 15000.
+   */
+  readonly sendTimeoutMs?: number
 }
 
 export class QueueDispatchError extends Data.TaggedError('QueueDispatchError')<{
@@ -42,10 +54,11 @@ export class QueueDispatchError extends Data.TaggedError('QueueDispatchError')<{
 
 /**
  * An {@link EffectWorker} that sends each attempt to a Cloudflare Queue. A send the queue rejects
- * (a 429, for one) is sent again later as the same attempt; a producer that knows a message can
- * never be taken rejects with `EffectDispatchRefused`. A message the queue accepts
- * and later dead-letters is recovered by the effect's schedule-to-start timeout, which every routed
- * effect must set. Cancellation reaches a running attempt through its callback responses, since a
+ * (a 429, for one) or leaves unanswered is sent again later as the same attempt; a producer that
+ * knows a message can never be taken rejects with `EffectDispatchRefused`. An unanswered send may
+ * still have arrived, and the consumer drops the second copy. A message the queue accepts and later
+ * dead-letters is recovered by the effect's schedule-to-start timeout, which every routed effect
+ * must set. Cancellation reaches a running attempt through its callback responses, since a
  * queued message cannot be recalled.
  */
 export function cloudflareQueueWorker(options: CloudflareQueueWorkerOptions): EffectWorker {
@@ -70,6 +83,8 @@ function sendTask(
     )
   }
 
+  const sendTimeoutMs = options.sendTimeoutMs ?? DEFAULT_QUEUE_SEND_TIMEOUT_MS
+
   return queueMessage(task, options).pipe(
     Effect.flatMap((message) =>
       Effect.tryPromise({
@@ -80,7 +95,17 @@ function sendTask(
             : new QueueDispatchError({
                 message: `queue send failed: ${cause instanceof Error ? cause.message : String(cause)}`,
               }),
-      }),
+      }).pipe(
+        Effect.timeoutOrElse({
+          duration: sendTimeoutMs,
+          orElse: () =>
+            Effect.fail(
+              new QueueDispatchError({
+                message: `queue send failed: no answer within ${sendTimeoutMs} ms`,
+              }),
+            ),
+        }),
+      ),
     ),
   )
 }
