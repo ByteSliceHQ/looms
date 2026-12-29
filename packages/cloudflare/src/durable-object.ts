@@ -99,6 +99,8 @@ export abstract class LoomsDurableObject<Env = unknown> extends DurableObject<En
   private store?: DurableObjectEventStore
   private alarms?: DurableObjectAlarms
   private awake?: AwakeDelivery
+  /** The time the last alarm to fire was set for. Outlives the cell, which the alarm may build. */
+  private alarmFiredFor: number | null = null
   private authorize: Authorize = defaultAuthorize
 
   abstract configure(env: Env): LoomsDurableObjectConfig | Promise<LoomsDurableObjectConfig>
@@ -136,6 +138,7 @@ export abstract class LoomsDurableObject<Env = unknown> extends DurableObject<En
         () =>
           this.store?.projectorDelivery?.nextDueAt(runId).pipe(Effect.orDie) ??
           Effect.succeed(null),
+        () => this.alarmFiredFor,
       )
 
       // waitUntil keeps the isolate alive until delivery finishes without holding up the wake, and
@@ -324,7 +327,10 @@ export abstract class LoomsDurableObject<Env = unknown> extends DurableObject<En
   }
 
   /** A rejected alarm is retried by the platform with backoff, so failures just propagate. */
-  override alarm(): Promise<void> {
+  override alarm(alarmInfo?: AlarmInvocationInfo): Promise<void> {
+    // Before the cell is built, since building it can set the alarm.
+    this.alarmFiredFor = alarmInfo?.scheduledTime ?? null
+
     return this.getCell()
       .then((cell) => {
         // Otherwise a wake still running here would keep rearming for the deadline that just
