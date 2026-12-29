@@ -35,6 +35,7 @@ export {
 export {
   cloudflareQueueWorker,
   DEFAULT_MAX_QUEUE_MESSAGE_BYTES,
+  DEFAULT_QUEUE_SEND_TIMEOUT_MS,
   QueueDispatchError,
   type CloudflareQueueWorkerOptions,
   type QueueProducer,

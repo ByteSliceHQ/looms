@@ -84,6 +84,7 @@ function harness(
     blobs?: BlobStore
     maxRetries?: number
     secretProvider?: SecretProvider
+    sendTimeoutMs?: number
   } = {},
 ): Harness {
   const queue = createMemoryQueue({ maxRetries: options.maxRetries })
@@ -104,6 +105,7 @@ function harness(
     worker: cloudflareQueueWorker({
       routes: [{ effects: [exec], queue: producer }],
       blobs: options.blobs,
+      sendTimeoutMs: options.sendTimeoutMs,
     }),
     authorize: bearerAuth({ worker: WORKER_TOKEN }),
     secretProvider: options.secretProvider,
@@ -522,6 +524,76 @@ describe('Cloudflare Queues effect transport', () => {
     expect(types).toContain('runtime.effect.dispatch.deferred')
     expect(types).not.toContain('runtime.effect.retry.scheduled')
     expect(sent.map((message) => message.attempt)).toEqual([1, 1])
+    await looms.stop()
+  })
+
+  test('a send the queue never answers is sent again as the same attempt', async () => {
+    const { looms, queue, sent, callbacks } = harness({
+      sendTimeoutMs: 50,
+      producer: (memory, attempts) => ({
+        send: (message, sendOptions) => {
+          attempts.push(message)
+
+          return attempts.length === 1
+            ? Promise.withResolvers<void>().promise
+            : memory.send(message, sendOptions)
+        },
+      }),
+    })
+
+    const started = await looms.start(definition, null)
+
+    await waitFor(() => queue.size() === 1)
+
+    await queueConsumer({ callbacks, handlers: { 'sandbox.exec': done } })(
+      await Effect.runPromise(queue.batch()),
+    )
+
+    const types = await eventTypes(looms, started.runId)
+
+    expect(types).toContain('runtime.effect.dispatch.deferred')
+    expect(types).not.toContain('runtime.effect.retry.scheduled')
+    expect(sent.map((message) => message.attempt)).toEqual([1, 1])
+    expect(await status(looms, started.runId)).toBe('completed')
+    await looms.stop()
+  })
+
+  test('a send that arrived but was never answered runs the handler once', async () => {
+    let runs = 0
+
+    const { looms, queue, sent, callbacks } = harness({
+      sendTimeoutMs: 50,
+      producer: (memory, attempts) => ({
+        send: async (message, sendOptions) => {
+          attempts.push(message)
+          await memory.send(message, sendOptions)
+
+          if (attempts.length === 1) {
+            await Promise.withResolvers<void>().promise
+          }
+        },
+      }),
+    })
+
+    const started = await looms.start(definition, null)
+
+    await waitFor(() => queue.size() === 2)
+
+    await queueConsumer({
+      callbacks,
+      handlers: {
+        'sandbox.exec': (task, ctx) => {
+          runs += 1
+
+          return done(task, ctx)
+        },
+      },
+    })(await Effect.runPromise(queue.batch()))
+
+    expect(sent).toHaveLength(2)
+    expect(runs).toBe(1)
+    expect(queue.size()).toBe(0)
+    expect(await status(looms, started.runId)).toBe('completed')
     await looms.stop()
   })
 
