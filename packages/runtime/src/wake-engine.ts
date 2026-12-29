@@ -134,7 +134,12 @@ export function createWakeEngine(options: WakeEngineOptions): LoomsRuntime['wake
   const livenessLeaseMs = Math.max(1, options.livenessLeaseMs ?? DEFAULT_LIVENESS_LEASE_MS)
   const livenessRenewMs = Math.max(1, Math.floor(livenessLeaseMs / 3))
 
-  const closeLaunchedRuns = (store: EventStore, runId: string, cursor: RunCursor) =>
+  const closeLaunchedRuns = (
+    store: EventStore,
+    runId: string,
+    cursor: RunCursor,
+    askedToStop: Set<string>,
+  ) =>
     Effect.gen(function* () {
       let next = cursor
       const state = next.state
@@ -160,9 +165,16 @@ export function createWakeEngine(options: WakeEngineOptions): LoomsRuntime['wake
           next = yield* applyAppend(store, runId, next, stripSeq([requested]), appended)
         }
 
+        // A child answers by waking this run, which makes the wake go round again. Asking each
+        // child once per wake keeps one that answers without settling from repeating that forever.
+        const children = next.state.launchedRuns.filter((child) => !askedToStop.has(child.runId))
+
         yield* Effect.forEach(
-          next.state.launchedRuns,
-          (child) => options.launcher().cancel(child.runId),
+          children,
+          (child) => {
+            askedToStop.add(child.runId)
+            return options.launcher().cancel(child.runId)
+          },
           {
             concurrency: 1,
             discard: true,
@@ -218,6 +230,8 @@ export function createWakeEngine(options: WakeEngineOptions): LoomsRuntime['wake
       // `effectId:attempt` of every attempt this wake started, across its passes. An attempt
       // found running that is not here was started by a wake that never finished it.
       const startedByThisWake = new Set<string>()
+      // The launched runs this wake has asked to stop, across its passes.
+      const askedToStop = new Set<string>()
       // When the liveness deadline is next due for renewal; `null` while this wake holds none.
       let livenessRenewAt: number | null = null
 
@@ -314,7 +328,7 @@ export function createWakeEngine(options: WakeEngineOptions): LoomsRuntime['wake
               cursor = yield* applyAppend(store, runId, cursor, stripSeq(events), appended)
             }
 
-            cursor = yield* closeLaunchedRuns(store, runId, cursor)
+            cursor = yield* closeLaunchedRuns(store, runId, cursor, askedToStop)
 
             // A finished run starts no more attempts, so nothing it holds is needed again.
             yield* options.runSecrets.release(store, runId, cursor.state)
@@ -927,7 +941,7 @@ export function createWakeEngine(options: WakeEngineOptions): LoomsRuntime['wake
           }
 
           if (isRunTerminal(cursor.state)) {
-            cursor = yield* closeLaunchedRuns(store, runId, cursor)
+            cursor = yield* closeLaunchedRuns(store, runId, cursor, askedToStop)
             // The run finished in this wake. A wake of a run that had already finished does the
             // same above, which covers a host that stopped between the two.
             yield* options.runSecrets.release(store, runId, cursor.state)
