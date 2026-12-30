@@ -322,7 +322,7 @@ export function createWorkerCallbacks(options: WorkerCallbacksOptions) {
     return options.wake(runId)
   }
 
-  const applyWorkerCallback = (runId: string, callback: WorkerCallbackInput) =>
+  const commitWorkerCallback = (runId: string, callback: WorkerCallbackInput) =>
     withRunIngress(
       runId,
       Effect.gen(function* () {
@@ -346,7 +346,7 @@ export function createWorkerCallbacks(options: WorkerCallbacksOptions) {
 
         return committed.value.result
       }),
-    ).pipe(Effect.tap((result) => (result.status === 'stale' ? Effect.void : wakeFor(runId))))
+    )
 
   const workerSecrets = (runId: string, callback: WorkerCallback) =>
     Effect.gen(function* () {
@@ -391,6 +391,31 @@ export function createWorkerCallbacks(options: WorkerCallbacksOptions) {
           ),
         )
     })
+
+  /**
+   * Adds the attempt's secrets to the answer of a start that asked for them. They are read once
+   * the start is committed, by the same rules as `workerSecrets`. The start stands whatever comes
+   * of that, so a host that could not read them answers without them and the worker asks again.
+   */
+  const answerStart = (runId: string, callback: WorkerCallback, result: WorkerCallbackResult) =>
+    workerSecrets(runId, callback).pipe(
+      Effect.map((secrets): WorkerCallbackResult => ({ ...result, secrets })),
+      Effect.catch((error) =>
+        Effect.logWarning(
+          `[@looms/runtime] could not read the secrets of ${runId} ${callback.effectId} attempt ${callback.attempt} with its start: ${error.message}`,
+        ).pipe(Effect.as(result)),
+      ),
+    )
+
+  const applyWorkerCallback = (runId: string, callback: WorkerCallbackInput) =>
+    commitWorkerCallback(runId, callback).pipe(
+      Effect.filterOrElse(
+        (result) =>
+          callback.kind !== 'started' || !callback.withSecrets || result.status !== 'accepted',
+        (result) => answerStart(runId, callback, result),
+      ),
+      Effect.tap((result) => (result.status === 'stale' ? Effect.void : wakeFor(runId))),
+    )
 
   return { workerCallback: applyWorkerCallback, workerSecrets }
 }

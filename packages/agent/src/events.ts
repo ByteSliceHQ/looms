@@ -30,9 +30,15 @@ export const AgentTurnTextDeltaPayloadSchema = Schema.Struct({
   delta: Schema.String,
 })
 
+/** Ephemeral: a piece of what the model thinks before it replies, where its provider shows it. */
+export const AgentTurnThinkingDeltaPayloadSchema = Schema.Struct({
+  turn: Schema.Finite,
+  delta: Schema.String,
+})
+
 /**
  * Ephemeral: the model call failed for a transient reason and is made again after `delayMs`.
- * Text this turn streamed before it is void.
+ * Text and thinking this turn streamed before it is void.
  */
 export const AgentTurnRetryingPayloadSchema = Schema.Struct({
   turn: Schema.Finite,
@@ -232,6 +238,7 @@ export const agentCatalog = defineEventCatalog('agent', {
   'turn.started': AgentTurnStartedPayloadSchema,
   'turn.settled': AgentTurnSettledPayloadSchema,
   'turn.text_delta': AgentTurnTextDeltaPayloadSchema,
+  'turn.thinking_delta': AgentTurnThinkingDeltaPayloadSchema,
   'turn.retrying': AgentTurnRetryingPayloadSchema,
   'turn.cut_off': AgentTurnCutOffPayloadSchema,
   message: AgentMessageEventPayloadSchema,

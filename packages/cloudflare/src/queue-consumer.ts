@@ -161,7 +161,11 @@ export function processQueueMessage(
   const attempt: WorkerCallback = { effectId: task.effectId, attempt: task.attempt }
 
   return callback(() =>
-    options.callbacks.workerCallback(task.runId, { ...attempt, kind: 'started' }),
+    options.callbacks.workerCallback(task.runId, {
+      ...attempt,
+      kind: 'started',
+      withSecrets: true,
+    }),
   ).pipe(
     Effect.matchEffect({
       onFailure: () => redeliver,
@@ -169,7 +173,7 @@ export function processQueueMessage(
         Effect.sync(() => message.ack()).pipe(
           Effect.andThen(
             started.status === 'accepted'
-              ? runAttempt(task, attempt, handler, started.cancelRequested, options)
+              ? runAttempt(task, attempt, handler, started, options)
               : Effect.void,
           ),
         ),
@@ -194,12 +198,12 @@ function runAttempt(
   task: QueueEffectMessage,
   attempt: WorkerCallback,
   handler: QueueTaskHandler,
-  cancelRequested: boolean,
+  started: WorkerCallbackResult,
   options: QueueConsumerOptions,
 ): Effect.Effect<void> {
   const controller = new AbortController()
 
-  if (cancelRequested) {
+  if (started.cancelRequested) {
     controller.abort()
   }
 
@@ -218,11 +222,17 @@ function runAttempt(
 
   const emitted: EventInput[] = []
 
+  // The answer to `started` carries them. A host that could not read them then is asked again.
+  const askForSecrets =
+    started.secrets === undefined
+      ? persist(
+          callback(() => options.callbacks.workerSecrets(task.runId, attempt)),
+          SECRETS_FOR,
+        )
+      : Effect.succeed(started.secrets)
+
   const loadSecrets = () =>
-    persist(
-      callback(() => options.callbacks.workerSecrets(task.runId, attempt)),
-      SECRETS_FOR,
-    ).pipe(
+    askForSecrets.pipe(
       Effect.flatMap((result) => {
         if (result.status === 'accepted') {
           return Effect.succeed(result.secrets)

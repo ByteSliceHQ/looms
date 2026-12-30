@@ -38,6 +38,7 @@ export {
   authAllowed,
   authAllowedAs,
   authDenied,
+  authView,
   authResponse,
   bearerAuth,
   defaultAuthorize,

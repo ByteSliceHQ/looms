@@ -43,6 +43,8 @@ export function summarizeAgentEvent(event: DebuggerEvent): EventSummary | undefi
       }
     case 'agent.turn.text_delta':
       return { title: 'text delta', detail: jsonText(payload.delta) }
+    case 'agent.turn.thinking_delta':
+      return { title: 'thinking delta', detail: jsonText(payload.delta) }
     case 'agent.message':
       return { title: 'agent message', detail: messageContent(event.payload) }
 

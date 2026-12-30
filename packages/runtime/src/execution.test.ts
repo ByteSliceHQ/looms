@@ -476,6 +476,37 @@ describe('createLooms runtime', () => {
     expect(deltas.every((event) => event.ephemeral === true)).toBe(true)
   })
 
+  test('streams what the model thinks as live events of its own', async () => {
+    const llm = {
+      async complete(args: { onThinkingDelta?: (delta: string) => void | Promise<void> }) {
+        await args.onThinkingDelta?.('The user ')
+        await args.onThinkingDelta?.('')
+        await args.onThinkingDelta?.('said hi')
+
+        return {
+          message: { role: 'assistant', content: 'hello' },
+          done: true,
+          output: { text: 'hello' },
+        }
+      },
+    }
+
+    const bot = defineAgent({ name: 'thinker', instructions: 'think' })
+    const looms = createLooms({ modules: [agent({ definitions: [bot], llm })] })
+    const { runId } = await looms.start(bot, 'hi')
+
+    const thoughts = (await looms.getEvents(runId)).filter(
+      (event) => event.type === 'agent.turn.thinking_delta',
+    )
+
+    expect(thoughts.map((event) => event.payload)).toEqual([
+      { turn: 1, delta: 'The user ' },
+      { turn: 1, delta: 'said hi' },
+    ])
+
+    expect(thoughts.every((event) => event.ephemeral === true)).toBe(true)
+  })
+
   test('coalesces live text deltas instead of appending one token at a time', async () => {
     const tokens = Array.from({ length: 50 }, (_, i) => `t${i}`)
 

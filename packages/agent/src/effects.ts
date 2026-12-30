@@ -461,6 +461,15 @@ function runCallLlm(args: {
                 threadId,
                 ephemeral: true,
               }),
+            onThinkingDelta: (delta) =>
+              delta === ''
+                ? undefined
+                : emit({
+                    type: 'agent.turn.thinking_delta',
+                    payload: { turn, delta },
+                    threadId,
+                    ephemeral: true,
+                  }),
           }),
         retry,
         signal,

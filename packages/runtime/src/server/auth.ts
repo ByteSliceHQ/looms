@@ -31,7 +31,16 @@ export type AuthDecision =
        */
       readonly actorId?: string
     }
-  | { readonly allowed: false; readonly status: number; readonly error: string }
+  | {
+      readonly allowed: false
+      readonly status: number
+      readonly error: string
+      /**
+       * The one view of the run the request may open instead; see `authView`. The request itself
+       * stays refused, so a host with no views never answers it with the run's events.
+       */
+      readonly view?: string
+    }
 
 export type Authorize = (request: Request, route: RouteInfo) => Effect.Effect<AuthDecision>
 
@@ -44,6 +53,14 @@ export function authAllowedAs(actorId: string): AuthDecision {
 
 export function authDenied(status: number, error: string): AuthDecision {
   return { allowed: false, status, error }
+}
+
+/**
+ * Refuses the run's events and allows `view` of them, which the host names and builds (`views` on
+ * a `LoomsDurableObject`). For a subscriber who may see some of a run and must not read its log.
+ */
+export function authView(view: string): AuthDecision {
+  return { allowed: false, status: 403, error: 'Only a view of this run is allowed', view }
 }
 
 export function authResponse(decision: AuthDecision): Response | null {

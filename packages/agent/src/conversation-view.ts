@@ -17,12 +17,14 @@ import {
   AgentTurnRetryingPayloadSchema,
   AgentTurnStartedPayloadSchema,
   AgentTurnTextDeltaPayloadSchema,
+  AgentTurnThinkingDeltaPayloadSchema,
   AgentTurnUsagePayloadSchema,
 } from './events'
 import {
   addTokenTotals,
   inputToLine,
   type Attachment,
+  type Message,
   type TokenTotals,
   type TokenUsage,
 } from './types'
@@ -58,6 +60,11 @@ export interface AgentViewAssistant {
   readonly seq: number
   readonly turn: number
   readonly text: string
+  /**
+   * What the model thought before it said that, where its provider shows it. While the turn
+   * streams it is what has arrived; after it is what the durable message kept.
+   */
+  readonly thinking?: string
   /** True while text is still arriving as deltas, before the durable message lands. */
   readonly streaming: boolean
   readonly toolCalls: readonly AgentViewToolCall[]
@@ -119,6 +126,7 @@ const readReceived = decode(AgentMessageReceivedPayloadSchema)
 const readSteered = decode(AgentSteeredPayloadSchema)
 const readTurnStarted = decode(AgentTurnStartedPayloadSchema)
 const readDelta = decode(AgentTurnTextDeltaPayloadSchema)
+const readThinking = decode(AgentTurnThinkingDeltaPayloadSchema)
 const readRetrying = decode(AgentTurnRetryingPayloadSchema)
 const readCutOff = decode(AgentTurnCutOffPayloadSchema)
 const readMessage = decode(AgentMessageEventPayloadSchema)
@@ -214,6 +222,13 @@ function userItem(
     attachments: attachments.length === 0 ? undefined : attachments,
     messageId,
   }
+}
+
+/** What a finished message says the model thought, or undefined when it kept none. */
+function thoughtIn(message: Message): string | undefined {
+  const text = (message.reasoning ?? []).map((part) => part.text).join('')
+
+  return text === '' ? undefined : text
 }
 
 /** Every streaming turn ends, and every running tool call is marked stopped. */
@@ -318,6 +333,20 @@ function reduceView(state: AgentConversationView, event: AnyEventEnvelope): Agen
           }
     }
 
+    case 'agent.turn.thinking_delta': {
+      const thought = readThinking(event)
+      return thought === undefined
+        ? state
+        : {
+            ...state,
+            status: 'working',
+            error: null,
+            items: withTurn(state.items, thought.turn, event.seq, (item) =>
+              item.streaming ? { ...item, thinking: (item.thinking ?? '') + thought.delta } : item,
+            ),
+          }
+    }
+
     case 'agent.turn.retrying': {
       const retrying = readRetrying(event)
       return retrying === undefined
@@ -327,7 +356,7 @@ function reduceView(state: AgentConversationView, event: AnyEventEnvelope): Agen
             status: 'retrying',
             error: retrying.error,
             items: withTurn(state.items, retrying.turn, event.seq, (item) =>
-              item.streaming ? { ...item, text: '' } : item,
+              item.streaming ? { ...item, text: '', thinking: undefined } : item,
             ),
           }
     }
@@ -349,6 +378,7 @@ function reduceView(state: AgentConversationView, event: AnyEventEnvelope): Agen
           const finished: AgentViewAssistant = {
             ...item,
             text: message.message.content,
+            thinking: thoughtIn(message.message) ?? item.thinking,
             streaming: false,
             usage: message.usage ?? item.usage,
           }

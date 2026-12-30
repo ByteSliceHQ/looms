@@ -40,6 +40,7 @@ const WorkerCallbackBodySchema = Schema.Struct({
   nonRetryable: Schema.optional(Schema.Boolean),
   retryAfterMs: Schema.optional(Schema.Finite),
   details: Schema.optional(JsonValueSchema),
+  withSecrets: Schema.optional(Schema.Boolean),
 })
 
 function workerCallbackInput(
@@ -89,8 +90,12 @@ function workerCallbackInput(
     }
 
     case 'started':
+      return body.withSecrets === true
+        ? { ...callback, kind: 'started', withSecrets: true }
+        : { ...callback, kind: 'started' }
+
     case 'cancelled':
-      return { ...callback, kind: params.action }
+      return { ...callback, kind: 'cancelled' }
 
     default: {
       const exhaustive: never = params.action
@@ -161,7 +166,9 @@ export function effectRoutes({ runtime, store }: RouteOptions): readonly Route[]
           }
 
           const result = yield* provideStore(runtime.workerCallback(params.runId, input), store)
-          return Response.json(result)
+
+          // The answer to `started` can carry the attempt's secrets.
+          return Response.json(result, { headers: { 'cache-control': 'no-store' } })
         }),
     }),
   ]

@@ -187,9 +187,13 @@ provider decides (see below).
 ### What an attempt receives
 
 An in-process worker receives the attempt's secrets on the dispatch task. A
-transport that persists that task must omit `secrets`. Its worker reads them with
+transport that persists that task must omit `secrets`. Its worker asks for them
+with its `started` callback (`withSecrets: true`), and an accepted answer carries
+them as `secrets`, so an attempt makes one call before its handler runs. A worker
+can also read them by themselves with
 `POST /runs/:runId/effects/:effectId/:attempt/secrets` (`client.workerSecrets`)
-after its `started` callback is accepted. The route uses `worker` access, so it
+once `started` is accepted, and must when the answer has no `secrets`: the host
+could not read them then. The route uses `worker` access, so it
 returns 503 until the host configures worker auth. It answers
 `{ status: 'accepted', secrets }` only while that attempt is started and
 unsettled, and `{ status: 'stale' }` or `{ status: 'cancelled' }` otherwise.
@@ -569,6 +573,40 @@ createLooms({
 
 const events = new EventSource(`/runs/${runId}/events?live=true&grant=${grant}`)
 ```
+
+A `read` grant reads the whole log: every tool's input and output, what a model
+thought, and the text of errors. For someone who may see only part of a run, issue
+a `view` grant and say what the view shows with `views` on the Durable Object:
+
+```ts
+const grant = await Effect.runPromise(
+  issueRunGrant(secret, { runId, principal: userId, access: 'view', view: 'progress', exp }),
+)
+
+class LoomsRun extends LoomsDurableObject<Env> {
+  configure(env: Env) {
+    return {
+      modules,
+      authorize: grantAuth({ secret: env.GRANT_SECRET }),
+      views: (view) =>
+        view === 'progress'
+          ? (event) => ({
+              items: event.type === 'import.progress' ? [event.payload] : [],
+              ended: event.type === 'runtime.run.completed',
+            })
+          : undefined,
+    }
+  }
+}
+```
+
+The grant opens a WebSocket on `GET /runs/:id/events` and nothing else: every HTTP
+read is refused, and so is a view the host does not offer. The socket sends
+`{ type: 'view', seq, items, ended }` (`decodeRunViewFrame` reads it) and closes with
+code 1000 when the view ends. Connect again with `fromSeq=<seq + 1>` to go on after a
+dropped connection. A reader is called with every retained event in order and may keep
+state between them; it is made again, and given the log from the start, after the
+object slept. An `authorize` of your own opens a view by answering `authView(name)`.
 
 ## Retention and compaction
 

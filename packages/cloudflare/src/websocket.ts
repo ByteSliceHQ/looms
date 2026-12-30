@@ -1,4 +1,4 @@
-import { Effect, Option, Predicate } from 'effect'
+import { Effect, Option, Predicate, Schema } from 'effect'
 
 import {
   attachmentFromFilter,
@@ -26,6 +26,8 @@ import {
   type LoomsRuntime,
 } from '@looms/runtime'
 
+import { ViewAttachment, type SocketViews, type ViewSocket } from './socket-views'
+
 const EVENTS_PATH = /^\/runs\/([^/]+)\/events\/?$/
 
 export interface HibernatingSocketState {
@@ -41,6 +43,8 @@ export interface OpenRunSocketOptions {
   readonly request: Request
   readonly runId: string
   readonly authorize?: Authorize
+  /** The views a request that may not read the log can open instead. */
+  readonly views?: SocketViews
   readonly createPair?: () => { readonly client: WebSocket; readonly server: WebSocket } | undefined
 }
 
@@ -68,6 +72,7 @@ export function attachSocketFanout(
   ctx: HibernatingSocketState,
   store: EventStore,
   runId: string,
+  views?: SocketViews,
 ): EventStore {
   return tapAppend(store, (events) =>
     readSubscriptionBounds(store, runId).pipe(
@@ -77,6 +82,7 @@ export function attachSocketFanout(
       Effect.orElseSucceed(() => {
         fanoutSubscription(acceptedSockets(ctx, runId), events, { head: 1 })
       }),
+      Effect.andThen(views?.push ?? Effect.void),
     ),
   )
 }
@@ -104,7 +110,9 @@ export function openRunSocket(options: OpenRunSocketOptions): Effect.Effect<Resp
 
     const decision = yield* authorize(options.request, route.value)
 
-    const denied = authResponse(decision)
+    const view = decision.allowed ? undefined : decision.view
+    const views = view !== undefined && options.views?.offers(view) ? options.views : undefined
+    const denied = views ? null : authResponse(decision)
 
     if (denied) {
       return denied
@@ -125,6 +133,25 @@ export function openRunSocket(options: OpenRunSocketOptions): Effect.Effect<Resp
 
     installAutoResponse(options.ctx)
     options.ctx.acceptWebSocket(pair.server, [options.runId])
+
+    const protocol = grantSubprotocol(options.request)
+
+    const connected = () =>
+      new Response(null, {
+        status: 101,
+        webSocket: pair.client,
+        headers: protocol ? { 'sec-websocket-protocol': protocol } : undefined,
+      })
+
+    if (views && view !== undefined) {
+      const opened = yield* views
+        .open(wrapViewSocket(pair.server), view, cursor.fromSeq - 1)
+        .pipe(Effect.option)
+
+      return Option.isNone(opened)
+        ? Response.json({ error: 'Event log is unavailable' }, { status: 500 })
+        : connected()
+    }
 
     const filter = subscriptionFilter(url)
     const attachment = attachmentFromFilter(filter, cursor.fromSeq, null)
@@ -156,13 +183,7 @@ export function openRunSocket(options: OpenRunSocketOptions): Effect.Effect<Resp
       }
     }
 
-    const protocol = grantSubprotocol(options.request)
-
-    return new Response(null, {
-      status: 101,
-      webSocket: pair.client,
-      headers: protocol ? { 'sec-websocket-protocol': protocol } : undefined,
-    })
+    return connected()
   })
 }
 
@@ -232,6 +253,11 @@ function tapAppend(
   }
 }
 
+/** The run's accepted sockets, for its views. */
+export function viewSockets(ctx: HibernatingSocketState, runId: string): readonly ViewSocket[] {
+  return (ctx.getWebSockets?.(runId) ?? []).map(wrapViewSocket)
+}
+
 function acceptedSockets(
   ctx: HibernatingSocketState,
   runId: string,
@@ -243,72 +269,59 @@ function acceptedSockets(
   return ctx.getWebSockets(runId).map(wrapSocket)
 }
 
-function wrapSocket(ws: WebSocket): AttachedSubscriptionSocket {
+/** What a socket of the log keeps while the object sleeps. */
+const LogAttachment = Schema.Struct({
+  principal: Schema.NullOr(Schema.String),
+  cursor: Schema.Finite,
+  threadId: Schema.NullOr(Schema.String),
+  includeEphemeral: Schema.Boolean,
+})
+
+/** A platform socket that keeps a `schema` value while the object sleeps. */
+function socketKeeping<T>(ws: WebSocket, schema: Schema.ConstraintDecoder<T>) {
+  const decode = Schema.decodeUnknownOption(schema)
+
   return {
-    send: (data) => {
+    send: (data: string) => {
       ws.send(data)
     },
-    close: (code, reason) => {
+    close: (code: number, reason: string) => {
       ws.close(code, reason)
     },
     get bufferedAmount() {
       return Predicate.isNumber(ws.bufferedAmount) ? ws.bufferedAmount : 0
     },
-    attachment: () => readAttachment(ws),
-    setAttachment: (attachment) => {
-      writeAttachment(ws, attachment)
+    attachment: () => {
+      if (!('deserializeAttachment' in ws)) {
+        return undefined
+      }
+
+      // oxlint-disable-next-line typescript/unbound-method -- hibernation methods are own properties of the platform socket
+      const read: unknown = ws.deserializeAttachment
+
+      return Predicate.isFunction(read) ? Option.getOrUndefined(decode(read.call(ws))) : undefined
+    },
+    setAttachment: (attachment: T) => {
+      if (!('serializeAttachment' in ws)) {
+        return
+      }
+
+      // oxlint-disable-next-line typescript/unbound-method -- hibernation methods are own properties of the platform socket
+      const write: unknown = ws.serializeAttachment
+
+      if (Predicate.isFunction(write)) {
+        write.call(ws, attachment)
+      }
     },
   }
 }
 
-function readAttachment(ws: WebSocket): SubscriptionAttachment | undefined {
-  if (!('deserializeAttachment' in ws)) {
-    return undefined
-  }
-
-  // oxlint-disable-next-line typescript/unbound-method -- hibernation methods are own properties of the platform socket
-  const read: unknown = ws.deserializeAttachment
-
-  if (!Predicate.isFunction(read)) {
-    return undefined
-  }
-
-  const value: unknown = read.call(ws)
-
-  if (!Predicate.isObject(value) || !('cursor' in value) || !Predicate.isNumber(value.cursor)) {
-    return undefined
-  }
-
-  const principal =
-    'principal' in value && (value.principal === null || Predicate.isString(value.principal))
-      ? value.principal
-      : null
-
-  const threadId = 'threadId' in value && Predicate.isString(value.threadId) ? value.threadId : null
-
-  const includeEphemeral = !('includeEphemeral' in value) || value.includeEphemeral !== false
-
-  return {
-    principal,
-    cursor: value.cursor,
-    threadId,
-    includeEphemeral,
-  }
+function wrapSocket(ws: WebSocket): AttachedSubscriptionSocket {
+  return socketKeeping(ws, LogAttachment)
 }
 
-function writeAttachment(ws: WebSocket, attachment: SubscriptionAttachment): void {
-  if (!('serializeAttachment' in ws)) {
-    return
-  }
-
-  // oxlint-disable-next-line typescript/unbound-method -- hibernation methods are own properties of the platform socket
-  const write: unknown = ws.serializeAttachment
-
-  if (!Predicate.isFunction(write)) {
-    return
-  }
-
-  write.call(ws, attachment)
+function wrapViewSocket(ws: WebSocket): ViewSocket {
+  return socketKeeping(ws, ViewAttachment)
 }
 
 function installAutoResponse(ctx: HibernatingSocketState): void {
