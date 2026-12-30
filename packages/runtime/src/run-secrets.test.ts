@@ -301,6 +301,82 @@ describe('secret provider', () => {
     await looms.stop()
   })
 
+  test('an accepted start carries the attempt secrets when it asks, and no other answer does', async () => {
+    let fail = false
+
+    const looms = createLooms({
+      modules: [workerModule],
+      worker: { handles: ['secrets.use'], dispatch: () => undefined },
+      authorize: bearerAuth({ worker: 'worker-token' }),
+      secretProvider: {
+        ...narrowing,
+        forAttempt: (input) => {
+          if (fail) {
+            throw new Error('down')
+          }
+
+          return narrowing.forAttempt!(input)
+        },
+      },
+    })
+
+    const begin = async (runId: string, body: string) => {
+      await looms.start(twiceRun, null, { runId, secrets: { tenant: 'acme' } })
+      const effectId = (await looms.getRun(runId)).outstandingEffects[0]?.effectId ?? ''
+
+      const start = async (token = 'worker-token') => {
+        const response = await looms.fetch(
+          new Request(
+            `http://looms.test/runs/${runId}/effects/${encodeURIComponent(effectId)}/1/started`,
+            { method: 'POST', headers: { authorization: `Bearer ${token}` }, body },
+          ),
+        )
+
+        return {
+          status: response?.status,
+          cache: response?.headers.get('cache-control'),
+          body: await response?.json(),
+        }
+      }
+
+      return { effectId, start }
+    }
+
+    const asked = await begin('run_with', '{"withSecrets":true}')
+
+    expect((await asked.start('someone-else')).status).toBe(401)
+
+    expect(await asked.start()).toEqual({
+      status: 200,
+      cache: 'no-store',
+      body: {
+        status: 'accepted',
+        cancelRequested: false,
+        secrets: {
+          status: 'accepted',
+          secrets: { token: `attempt:${asked.effectId}:1:${`${HELD}:acme`.length}` },
+        },
+      },
+    })
+
+    // The same message delivered twice starts nothing, so it is given nothing.
+    expect((await asked.start()).body).toEqual({ status: 'stale', cancelRequested: false })
+
+    const plain = await begin('run_without', '{}')
+    expect((await plain.start()).body).toEqual({ status: 'accepted', cancelRequested: false })
+
+    const down = await begin('run_down', '{"withSecrets":true}')
+    fail = true
+
+    expect((await down.start()).body).toEqual({
+      status: 'accepted',
+      cancelRequested: false,
+      secrets: { status: 'unavailable' },
+    })
+
+    await looms.stop()
+  })
+
   test('what a run holds is revoked and deleted when it finishes, and never put back', async () => {
     received = []
     const revoked: SecretContext[] = []

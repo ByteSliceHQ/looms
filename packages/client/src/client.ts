@@ -93,6 +93,7 @@ function workerCallbackBody(input: WorkerCallbackInput) {
     case 'heartbeat':
       return input.details === undefined ? {} : { details: input.details }
     case 'started':
+      return input.withSecrets ? { withSecrets: true } : {}
     case 'cancelled':
       return {}
 
@@ -102,15 +103,6 @@ function workerCallbackBody(input: WorkerCallbackInput) {
     }
   }
 }
-
-const WorkerCallbackResultSchema = Schema.Struct({
-  status: Schema.Union([
-    Schema.Literal('accepted'),
-    Schema.Literal('stale'),
-    Schema.Literal('cancelled'),
-  ]),
-  cancelRequested: Schema.Boolean,
-})
 
 const WorkerSecretsResultSchema = Schema.Union([
   Schema.Struct({ status: Schema.Literal('accepted'), secrets: SecretContextSchema }),
@@ -122,6 +114,16 @@ const WorkerSecretsResultSchema = Schema.Union([
     ]),
   }),
 ])
+
+const WorkerCallbackResultSchema = Schema.Struct({
+  status: Schema.Union([
+    Schema.Literal('accepted'),
+    Schema.Literal('stale'),
+    Schema.Literal('cancelled'),
+  ]),
+  cancelRequested: Schema.Boolean,
+  secrets: Schema.optional(WorkerSecretsResultSchema),
+})
 
 /** `appended` counts the events the run gained while the wake ran. */
 const WakeResultSchema = Schema.Struct({

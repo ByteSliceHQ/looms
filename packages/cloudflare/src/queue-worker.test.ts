@@ -734,7 +734,12 @@ describe('Cloudflare Queues effect transport', () => {
 
     await queueConsumer({
       callbacks: {
-        workerCallback: (runId, input) => callbacks.workerCallback(runId, input),
+        // A host that could not read the secrets with the start answers without them.
+        workerCallback: async (runId, input) => {
+          const { secrets: _secrets, ...result } = await callbacks.workerCallback(runId, input)
+
+          return result
+        },
         workerSecrets: (runId, attempt) => {
           asked += 1
 
@@ -746,6 +751,42 @@ describe('Cloudflare Queues effect transport', () => {
       handlers: { 'sandbox.exec': done },
     })(await Effect.runPromise(queue.batch()))
 
+    expect(asked).toBe(3)
+    expect(await status(looms, started.runId)).toBe('completed')
+    await looms.stop()
+  })
+
+  test('an attempt is given its secrets with its start, in one call before the handler', async () => {
+    const { looms, queue, callbacks } = harness()
+    const started = await looms.start(definition, null, { secrets: { token: SECRET } })
+    const calls: string[] = []
+    let given: string | undefined
+
+    await queueConsumer({
+      callbacks: {
+        workerCallback: (runId, input) => {
+          calls.push(input.kind)
+
+          return callbacks.workerCallback(runId, input)
+        },
+        workerSecrets: (runId, attempt) => {
+          calls.push('secrets')
+
+          return callbacks.workerSecrets(runId, attempt)
+        },
+      },
+      handlers: {
+        'sandbox.exec': (task, ctx) => {
+          calls.push('handler')
+          given = ctx.secrets.token
+
+          return done(task, ctx)
+        },
+      },
+    })(await Effect.runPromise(queue.batch()))
+
+    expect(calls).toEqual(['started', 'handler', 'complete'])
+    expect(given).toBe(SECRET)
     expect(await status(looms, started.runId)).toBe('completed')
     await looms.stop()
   })

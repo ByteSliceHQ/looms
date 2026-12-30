@@ -246,3 +246,5 @@ Implement `complete` for one model call. Besides the messages and tools, it rece
 Implement `complete` for one model call: map Looms messages and tool specs into your SDK, return an assistant message plus optional `{ id, name, arguments }` tool calls. Do not execute tools in the adapter — Looms does that so results are on the log.
 
 If `onTextDelta` is present, forward tokens. The agent module appends ephemeral `agent.turn.text_delta` events via `ctx.emit` so a chat UI can render tokens as they arrive.
+
+If `onThinkingDelta` is present and the provider shows what the model thinks, forward that too. It is appended as ephemeral `agent.turn.thinking_delta` events, and `foldAgentConversation` shows it as `thinking` on the assistant item. Thinking can repeat an agent's instructions and what its tools returned, so show it only to someone who may read those.

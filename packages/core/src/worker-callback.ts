@@ -10,7 +10,12 @@ export interface WorkerCallback {
 
 /** What an external worker reports about an effect attempt. */
 export type WorkerCallbackInput =
-  | (WorkerCallback & { readonly kind: 'started' | 'cancelled' })
+  | (WorkerCallback & {
+      readonly kind: 'started'
+      /** Asks for the attempt's secrets in the answer, which saves asking for them separately. */
+      readonly withSecrets?: boolean
+    })
+  | (WorkerCallback & { readonly kind: 'cancelled' })
   | (WorkerCallback & { readonly kind: 'heartbeat'; readonly details?: JsonValue })
   | (WorkerCallback & { readonly kind: 'complete'; readonly events: ReadonlyArray<EventInput> })
   | (WorkerCallback & {
@@ -31,6 +36,11 @@ export type WorkerCallbackKind = WorkerCallbackInput['kind']
 export interface WorkerCallbackResult {
   readonly status: 'accepted' | 'stale' | 'cancelled'
   readonly cancelRequested: boolean
+  /**
+   * The attempt's secrets, in the answer to an accepted `started` that asked for them. Absent when
+   * the host could not say: the worker then asks for them by themselves.
+   */
+  readonly secrets?: WorkerSecretsResult
 }
 
 /**

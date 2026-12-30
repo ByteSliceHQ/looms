@@ -104,4 +104,49 @@ describe('run grants', () => {
       await looms.stop()
     }
   })
+
+  test('a view grant names its view and reads nothing over HTTP', async () => {
+    const view = { runId, principal: 'user_1', access: 'view' as const, view: 'reply', exp: 5_000 }
+    const token = await Effect.runPromise(issueRunGrant(secret, view))
+    const authorize = grantAuth({ secret, now: () => 4_000 })
+
+    expect(await Effect.runPromise(verifyRunGrant(secret, token, 4_000))).toEqual(view)
+
+    const nameless = await Effect.runPromise(
+      issueRunGrant(secret, { ...view, view: '' }).pipe(Effect.flip),
+    )
+
+    expect(nameless.reason).toBe('claims')
+
+    const request = new Request(`http://looms.test/runs/${runId}/events?grant=${token}`)
+
+    expect(
+      await Effect.runPromise(authorize(request, { access: 'read', name: 'runs.events', runId })),
+    ).toMatchObject({ allowed: false, status: 403, view: 'reply' })
+
+    const other = await Effect.runPromise(
+      authorize(request, { access: 'read', name: 'runs.events', runId: 'run_2' }),
+    )
+
+    expect(other).not.toHaveProperty('view')
+
+    const looms = createLooms({ modules: [], authorize })
+
+    try {
+      const paths = ['', '/events', '/events?live=true', '/threads', '/effects', '/replay']
+
+      const statuses = await Promise.all(
+        paths.map(async (path) => {
+          const url = new URL(`http://looms.test/runs/${runId}${path}`)
+          url.searchParams.set('grant', token)
+
+          return (await looms.fetch(new Request(url)))?.status
+        }),
+      )
+
+      expect(statuses).toEqual(paths.map(() => 403))
+    } finally {
+      await looms.stop()
+    }
+  })
 })

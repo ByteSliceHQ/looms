@@ -16,6 +16,7 @@ import {
   type RunLauncher,
   type RunState,
   type RunStatusSnapshot,
+  type RunViews,
   type LoomsIds,
 } from '@looms/core'
 import type { Projector, ProjectorObserver } from '@looms/projectors'
@@ -41,7 +42,8 @@ import {
 } from './delete-terminal-run-storage'
 import { durableObjectEventStore, type DurableObjectEventStore } from './event-store'
 import type { DurableObjectNamespaceLike } from './router'
-import { attachSocketFanout, isRunSocketUpgrade, openRunSocket } from './websocket'
+import { socketViews, type SocketViews } from './socket-views'
+import { attachSocketFanout, isRunSocketUpgrade, openRunSocket, viewSockets } from './websocket'
 
 export interface LoomsDurableObjectConfig {
   readonly modules: readonly AnyRuntimeModule[]
@@ -80,6 +82,11 @@ export interface LoomsDurableObjectConfig {
   /** Authorizes the actor's HTTP API; see `createFetchHandler`. */
   readonly authorize?: Authorize
   /**
+   * Views of a run that a WebSocket can open in place of its log, for a request `authorize` answers
+   * with `authView` (a `view` grant, with `grantAuth`). Without it such a request is refused.
+   */
+  readonly views?: RunViews
+  /**
    * Starts runs from effect handlers. A schedule object passes `durableObjectLauncher` so fires
    * land in the target's object. Without it, a fire fails instead of writing into this object.
    */
@@ -105,6 +112,7 @@ export abstract class LoomsDurableObject<Env = unknown> extends DurableObject<En
   /** The time the last alarm to fire was set for. Outlives the cell, which the alarm may build. */
   private alarmFiredFor: number | null = null
   private authorize: Authorize = defaultAuthorize
+  private views?: SocketViews
 
   abstract configure(env: Env): LoomsDurableObjectConfig | Promise<LoomsDurableObjectConfig>
 
@@ -169,9 +177,18 @@ export abstract class LoomsDurableObject<Env = unknown> extends DurableObject<En
       this.awake = awake
       this.authorize = config.authorize ?? defaultAuthorize
 
+      this.views = config.views
+        ? socketViews({
+            runId,
+            store,
+            views: config.views,
+            sockets: () => viewSockets(this.ctx, runId),
+          })
+        : undefined
+
       const cell = createActorCell({
         runId,
-        store: attachSocketFanout(this.ctx, store, runId),
+        store: attachSocketFanout(this.ctx, store, runId, this.views),
         scheduler: alarms.scheduler,
         modules: config.modules,
         definitionResolver: config.definitionResolver,
@@ -247,6 +264,7 @@ export abstract class LoomsDurableObject<Env = unknown> extends DurableObject<En
         request: req,
         runId,
         authorize: this.authorize,
+        views: this.views,
       }),
     )
   }

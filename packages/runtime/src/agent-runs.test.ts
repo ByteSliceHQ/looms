@@ -904,4 +904,36 @@ describe('agent conversation view', () => {
       streaming: false,
     })
   })
+
+  test('shows thinking as it streams, drops it when the call is made again, and keeps the final one', () => {
+    const events = [
+      envelope(1, 'runtime.run.started', { rootThreadId: 'thr_1' }),
+      envelope(2, 'agent.turn.started', { turn: 1 }),
+      envelope(3, 'agent.turn.thinking_delta', { turn: 1, delta: 'Let me ' }, true),
+      envelope(4, 'agent.turn.thinking_delta', { turn: 1, delta: 'see' }, true),
+    ]
+
+    expect(foldAgentConversation(events).items.at(-1)).toMatchObject({ thinking: 'Let me see' })
+
+    const again = [
+      ...events,
+      envelope(5, 'agent.turn.retrying', { turn: 1, attempt: 1, error: 'busy', delayMs: 1 }, true),
+      envelope(6, 'agent.turn.thinking_delta', { turn: 1, delta: 'Hm' }, true),
+    ]
+
+    expect(foldAgentConversation(again).items.at(-1)).toMatchObject({ thinking: 'Hm' })
+
+    const said = (reasoning?: readonly { readonly text: string }[]) =>
+      envelope(7, 'agent.message', {
+        turn: 1,
+        message: { role: 'assistant', content: 'Hi', ...(reasoning ? { reasoning } : null) },
+      })
+
+    expect(foldAgentConversation([...again, said([{ text: 'Hmm.' }])]).items.at(-1)).toMatchObject({
+      text: 'Hi',
+      thinking: 'Hmm.',
+    })
+
+    expect(foldAgentConversation([...again, said()]).items.at(-1)).toMatchObject({ thinking: 'Hm' })
+  })
 })

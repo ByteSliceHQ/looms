@@ -1,6 +1,13 @@
 import { Data, Effect, Option, Schema } from 'effect'
 
-import { authAllowed, authDenied, type AuthDecision, type Authorize, type RouteInfo } from './auth'
+import {
+  authAllowed,
+  authDenied,
+  authView,
+  type AuthDecision,
+  type Authorize,
+  type RouteInfo,
+} from './auth'
 
 const textEncoder = new TextEncoder()
 const textDecoder = new TextDecoder()
@@ -8,13 +15,19 @@ const textDecoder = new TextDecoder()
 const unauthorized = authDenied(401, 'Unauthorized')
 const forbidden = authDenied(403, 'Forbidden')
 
-const GrantPayloadSchema = Schema.Struct({
+const grantFields = {
   v: Schema.Literal(1),
   runId: Schema.String,
   principal: Schema.String,
-  access: Schema.Literal('read'),
   exp: Schema.Finite,
-})
+}
+
+const GrantPayloadSchema = Schema.Union([
+  Schema.Struct({ ...grantFields, access: Schema.Literal('read') }),
+  Schema.Struct({ ...grantFields, access: Schema.Literal('view'), view: Schema.NonEmptyString }),
+])
+
+type GrantPayload = typeof GrantPayloadSchema.Type
 
 const GrantPayloadJson = Schema.fromJsonString(GrantPayloadSchema)
 const encodeGrantPayload = Schema.encodeSync(GrantPayloadJson)
@@ -26,13 +39,20 @@ export class GrantError extends Data.TaggedError('GrantError')<{
   readonly reason: GrantFailure
 }> {}
 
-/** Claims carried by a run grant. `exp` is an exclusive expiry in Unix milliseconds. */
-export interface RunGrant {
+interface RunGrantClaims {
   readonly runId: string
   readonly principal: string
-  readonly access: 'read'
+  /** An exclusive expiry in Unix milliseconds. */
   readonly exp: number
 }
+
+/**
+ * Claims carried by a run grant. `read` reads everything about the run, its log included. `view`
+ * opens one view of it and reads nothing else; the host says what each view shows.
+ */
+export type RunGrant =
+  | (RunGrantClaims & { readonly access: 'read' })
+  | (RunGrantClaims & { readonly access: 'view'; readonly view: string })
 
 export interface GrantAuthOptions {
   readonly secret: string
@@ -45,16 +65,8 @@ export interface GrantAuthOptions {
   readonly clockSkewMs?: number
 }
 
-interface GrantPayload {
-  readonly v: 1
-  readonly runId: string
-  readonly principal: string
-  readonly access: 'read'
-  readonly exp: number
-}
-
 /**
- * Signs a read grant for one run. The token is URL-safe and is also a legal WebSocket subprotocol
+ * Signs a grant for one run. The token is URL-safe and is also a legal WebSocket subprotocol
  * value, so a browser can send it as a query parameter or as `Sec-WebSocket-Protocol`.
  */
 export function issueRunGrant(secret: string, claims: RunGrant): Effect.Effect<string, GrantError> {
@@ -131,17 +143,14 @@ export function verifyRunGrant(
       return yield* new GrantError({ reason: 'expired' })
     }
 
-    return {
-      runId: decoded.value.runId,
-      principal: decoded.value.principal,
-      access: decoded.value.access,
-      exp: decoded.value.exp,
-    }
+    const { v: _v, ...grant } = decoded.value
+
+    return grant
   })
 }
 
 /**
- * Authorizes a read of the granted run. The token comes from the `grant` query parameter, or, when
+ * Authorizes a read of the granted run, or, for a `view` grant, its view alone. The token comes from the `grant` query parameter, or, when
  * that is absent, from a `v1.` WebSocket subprotocol. Writes, worker callbacks, operations, and
  * reads of any other run are refused. A host that accepts the subprotocol has to echo it on the
  * WebSocket response; see `grantSubprotocol`.
@@ -189,7 +198,11 @@ function grantDecision(grant: RunGrant, route: RouteInfo): AuthDecision {
     return forbidden
   }
 
-  return authAllowed
+  if (grant.access === 'read') {
+    return authAllowed
+  }
+
+  return route.name === 'runs.events' ? authView(grant.view) : forbidden
 }
 
 function grantPayload(claims: RunGrant): GrantPayload | undefined {
@@ -197,13 +210,15 @@ function grantPayload(claims: RunGrant): GrantPayload | undefined {
     return undefined
   }
 
-  return {
-    v: 1,
-    runId: claims.runId,
-    principal: claims.principal,
-    access: 'read',
-    exp: claims.exp,
+  const { runId, principal, exp } = claims
+
+  if (claims.access === 'read') {
+    return { v: 1, runId, principal, access: 'read', exp }
   }
+
+  return claims.view.length === 0
+    ? undefined
+    : { v: 1, runId, principal, access: 'view', view: claims.view, exp }
 }
 
 function finiteSkew(clockSkewMs: number | undefined): number {
