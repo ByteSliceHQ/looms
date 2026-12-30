@@ -5,6 +5,7 @@ import { JsonValueSchema, type JsonValue } from '@looms/core'
 
 import {
   AuthorKindSchema,
+  BoardChannelSummarySchema,
   BoardError,
   BoardErrorCodeSchema,
   BoardEventSchema,
@@ -15,6 +16,7 @@ import {
   TaskClaimSchema,
   TaskStateSchema,
   ThreadStatusSchema,
+  type BoardChannelSummary,
   type BoardErrorCode,
   type BoardMessage,
   type BoardTask,
@@ -124,6 +126,10 @@ const calls = {
     input: Schema.Struct({}),
     output: Schema.Array(ChannelConfigSchema),
   },
+  channelSummaries: {
+    input: Schema.Struct({}),
+    output: Schema.Array(BoardChannelSummarySchema),
+  },
   label: {
     input: Schema.Struct({
       by: Schema.String,
@@ -145,6 +151,9 @@ const calls = {
       threadStatus: Schema.optional(ThreadStatusSchema),
       rootsOnly: Schema.optional(Schema.Boolean),
       labels: Labels,
+      search: Text,
+      since: Count,
+      before: Count,
       after: Text,
       limit: Count,
     }),
@@ -232,6 +241,7 @@ export type BoardValue =
   | BoardMessage
   | readonly BoardMessage[]
   | readonly ChannelConfig[]
+  | readonly BoardChannelSummary[]
   | BoardTask
   | readonly BoardTask[]
   | TaskClaim
@@ -311,6 +321,8 @@ const handlers = {
     return board.setThreadStatus(parse('setThreadStatus', calls.setThreadStatus.input, input))
   },
   channels: (board) => (board.channels ? board.channels() : Promise.resolve([])),
+  channelSummaries: (board) =>
+    board.channelSummaries ? board.channelSummaries() : Promise.resolve([]),
   label: (board, input) => board.label(parse('label', calls.label.input, input)),
   messages: (board, input) => board.messages(parse('messages', calls.messages.input, input)),
   createTask: (board, input) =>
@@ -455,6 +467,7 @@ export function remoteBoard(options: RemoteBoardOptions): MessageBoard {
     react: (input) => call('react', input, calls.react.output),
     setThreadStatus: (input) => call('setThreadStatus', input, calls.setThreadStatus.output),
     channels: () => call('channels', {}, calls.channels.output),
+    channelSummaries: () => call('channelSummaries', {}, calls.channelSummaries.output),
     label: (input) => call('label', input, calls.label.output),
     messages: (query = {}) => call('messages', query, calls.messages.output),
     createTask: (input) => call('createTask', input, calls.createTask.output),

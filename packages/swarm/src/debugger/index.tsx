@@ -31,6 +31,18 @@ export const swarmDebugger: DebuggerPlugin = createSwarmDebugger()
 
 export { SwarmPanels, SwarmView, SwarmWorkspace, swarmBoard, summarizeSwarmEvent }
 export type { BoardReader }
-export { applyEvents, boardTaskGroups, boardThreads, type SwarmBoard } from './board-fold'
+export {
+  activationEvents,
+  applyEvents,
+  boardAt,
+  boardCommunicationGraph,
+  boardTaskGroups,
+  boardThreads,
+  type CommunicationActor,
+  type CommunicationChannel,
+  type CommunicationEdge,
+  type CommunicationGraph,
+  type SwarmBoard,
+} from './board-fold'
 export { followBoard, useLiveBoard, type LiveBoard } from './board-reader'
 export type { SwarmBoardView } from './swarm-view'

@@ -39,6 +39,8 @@ export const AttachmentSchema = Schema.Struct({
   size: Schema.optional(Schema.Finite),
   /** Where a model provider can fetch the bytes itself, when the application has such a URL. */
   url: Schema.optional(Schema.String),
+  /** Optional short text excerpt for text/code/log files so readers can preview before opening. */
+  preview: Schema.optional(Schema.String),
 })
 export type Attachment = Schema.Schema.Type<typeof AttachmentSchema>
 

@@ -148,15 +148,39 @@ function listens(member: SwarmMember, channel: string): boolean {
   return (member.channels ?? []).some((filter) => channelMatches(filter, channel))
 }
 
+function mayWake(
+  event: BoardEvent,
+  target: string,
+  roster?: Readonly<Record<string, SwarmMemberConfig>>,
+): boolean {
+  if (!roster) {
+    return true
+  }
+
+  if (event.message?.byKind !== undefined && event.message.byKind !== 'member') {
+    return true
+  }
+
+  const author = roster[event.by]
+
+  if (!author || author.canWake === undefined) {
+    return true
+  }
+
+  return author.canWake.includes(target)
+}
+
 /**
  * Whether a board event should wake `member`. A member is never woken by its own writes.
  * Respects channel physics (`threads`, `knowledge`, `human_only`, `log`), decoupled `wake`,
- * silent events (`message.reacted`, `message.labeled`), and per-thread peer-hop caps.
+ * member `canWake` topology allowlists, silent events (`message.reacted`, `message.labeled`),
+ * and per-thread peer-hop caps.
  */
 export function concerns(
   member: SwarmMember,
   event: BoardEvent,
   channels?: readonly ChannelConfig[],
+  roster?: Readonly<Record<string, SwarmMemberConfig>>,
 ): boolean {
   if (event.by === member.name) {
     return false
@@ -171,9 +195,10 @@ export function concerns(
   }
 
   const { message, task } = event
+  const wakeAllowed = mayWake(event, member.name, roster)
 
   if (task) {
-    if (event.type === 'task.created' && message) {
+    if (event.type === 'task.created' && message && wakeAllowed) {
       const effectiveWake = message.wake ?? message.mentions
 
       if (effectiveWake.includes(member.name)) {
@@ -188,7 +213,9 @@ export function concerns(
         event.type === 'task.reopened')
 
     return (
-      offered && (task.for === member.name || (task.for === null && listens(member, task.channel)))
+      offered &&
+      ((task.for === member.name && wakeAllowed) ||
+        (task.for === null && listens(member, task.channel)))
     )
   }
 
@@ -197,7 +224,7 @@ export function concerns(
   }
 
   const config = resolveChannelConfig(channels, message.channel)
-  const effectiveWake = message.wake ?? message.mentions
+  const effectiveWake = wakeAllowed ? (message.wake ?? message.mentions) : []
   const byKind = message.byKind ?? 'person'
 
   if (config.mode === 'log') {
@@ -305,7 +332,9 @@ function hasRosterExpansion(previous: SwarmState['roster'], next: SwarmState['ro
 
 function deliver(state: SwarmState, events: readonly BoardEvent[]): SwarmState['members'] {
   const woken = Object.values(state.roster).flatMap((member) => {
-    const concerning = events.filter((event) => concerns(member, event, state.channels))
+    const concerning = events.filter((event) =>
+      concerns(member, event, state.channels, state.roster),
+    )
 
     if (concerning.length === 0) {
       return []
@@ -858,11 +887,16 @@ export function createSwarmThread(
 
           const others = allMembers
             .filter((other) => other.name !== name)
-            .map((other) =>
-              other.description === undefined
-                ? { name: other.name }
-                : { name: other.name, description: other.description },
-            )
+            .map((other) => {
+              const base = { name: other.name }
+
+              const withDescription =
+                other.description === undefined ? base : { ...base, description: other.description }
+
+              return other.canWake === undefined
+                ? withDescription
+                : { ...withDescription, canWake: other.canWake }
+            })
 
           const activateInput = {
             ...definition,

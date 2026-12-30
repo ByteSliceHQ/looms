@@ -10,11 +10,12 @@ import {
   resolveChannelConfig,
 } from './board'
 import { boardChannelPhysicsConformance } from './conformance'
-import { defineSwarm } from './definitions'
+import { defineSwarm, toMemberConfig } from './definitions'
 import { ensureSwarm } from './ensure'
 import { createMemoryBoard } from './memory-board'
 import { swarm } from './module'
 import { swarmStatus } from './projections'
+import { activationPrompt } from './prompt'
 import { boardHandler, remoteBoard } from './remote-board'
 import { nudge } from './signals'
 import { concerns } from './threads'
@@ -410,6 +411,212 @@ describe('end-to-end swarm channel physics', () => {
       const facts = await board.messages({ channel: 'facts', rootsOnly: true })
 
       expect(facts.map((d) => d.slug)).toEqual(['rates', 'last-quote'])
+
+      // 4. Activation provenance cursors are recorded on swarmStatus.recent.
+      expect(status.recent[0]?.cursors?.length).toBeGreaterThan(0)
+    } finally {
+      await looms.stop()
+    }
+  })
+
+  test('enforces canWake topology allowlists and exposes board_channels + search tools', async () => {
+    const concierge = toMemberConfig({
+      name: 'concierge',
+      agent: { kind: 'agent', name: 'concierge' },
+      channels: ['inquiries'],
+      canWake: ['rate-keeper'],
+    })
+
+    const rateKeeper = toMemberConfig({
+      name: 'rate-keeper',
+      agent: { kind: 'agent', name: 'rate-keeper' },
+      channels: ['pricing'],
+    })
+
+    const exec = toMemberConfig({
+      name: 'exec',
+      agent: { kind: 'agent', name: 'exec' },
+      channels: ['escalations'],
+    })
+
+    const roster = {
+      concierge,
+      'rate-keeper': rateKeeper,
+      exec,
+    }
+
+    const wakeEvent: BoardEvent = {
+      cursor: '1',
+      type: 'message.posted',
+      at: 2_000,
+      by: 'concierge',
+      message: baseMessage({
+        id: 'msg_2',
+        channel: 'inquiries',
+        by: 'concierge',
+        byKind: 'member',
+        re: 'msg_1',
+        replyTo: 'msg_1',
+        replyToBy: 'guest',
+        wake: ['rate-keeper', 'exec'],
+        attachments: [
+          {
+            id: 'att_1',
+            mediaType: 'text/plain',
+            name: 'quote.txt',
+            preview: 'Total: $1,800 for 4 nights',
+          },
+        ],
+      }),
+    }
+
+    expect(concerns(rateKeeper, wakeEvent, CHANNELS, roster)).toBe(true)
+    expect(concerns(exec, wakeEvent, CHANNELS, roster)).toBe(false)
+
+    // Task assignment cannot bypass canWake topology allowlists.
+    const assignedTaskEvent: BoardEvent = {
+      cursor: '2',
+      type: 'task.created',
+      at: 2_500,
+      by: 'concierge',
+      message: baseMessage({
+        id: 'msg_3',
+        channel: 'inquiries',
+        by: 'concierge',
+        byKind: 'member',
+        text: 'Escalate to exec',
+      }),
+      task: {
+        id: 'msg_3',
+        channel: 'inquiries',
+        text: 'Escalate to exec',
+        by: 'concierge',
+        for: 'exec',
+        needs: [],
+        state: 'ready',
+        holder: null,
+        epoch: 0,
+        leaseUntil: null,
+        note: null,
+        createdAt: 2_500,
+        updatedAt: 2_500,
+      },
+    }
+
+    expect(concerns(exec, assignedTaskEvent, CHANNELS, roster)).toBe(false)
+
+    // Human authors are never constrained by a member's canWake policy even on name collision.
+    const personCollisionEvent: BoardEvent = {
+      ...wakeEvent,
+      cursor: '3',
+      message: {
+        ...wakeEvent.message!,
+        byKind: 'person',
+      },
+    }
+
+    expect(concerns(exec, personCollisionEvent, CHANNELS, roster)).toBe(true)
+
+    // Prompt must not tag "(woke you)" when author's canWake disallows waking this member.
+    const execPrompt = activationPrompt(
+      {
+        name: 'ops',
+        members: [concierge, rateKeeper, exec],
+        channels: CHANNELS,
+      },
+      exec,
+      [wakeEvent],
+    )
+
+    expect(execPrompt).not.toContain('woke you')
+
+    const promptText = activationPrompt(
+      {
+        name: 'ops',
+        members: [concierge, rateKeeper, exec],
+        channels: [...CHANNELS, { name: 'legacy', mode: 'threads', archived: true }],
+      },
+      concierge,
+      [wakeEvent],
+    )
+
+    expect(promptText).toContain('Wake policy: you may only wake @rate-keeper.')
+    expect(promptText).toContain('#legacy (threads, archived: read-only history)')
+    expect(promptText).toContain('preview: "Total: $1,800 for 4 nights"')
+
+    // End-to-end tool call for board_channels and board_read with search.
+    const seenToolResults: string[] = []
+
+    const inspector = defineAgent({
+      name: 'inspector-agent',
+      instructions: 'Inspect channels and search.',
+      resolveTools: memberTools,
+    })
+
+    const inspectSwarm = defineSwarm({
+      name: 'inspect-ops',
+      pollIntervalMs: null,
+      channels: CHANNELS,
+      members: [{ name: 'inspector', agent: inspector, channels: ['inquiries'], canWake: [] }],
+    })
+
+    let calls = 0
+
+    const script = (ctx: AgentTurnContext): readonly ToolCall[] | undefined => {
+      for (const msg of ctx.messages) {
+        if (msg.role === 'tool') {
+          seenToolResults.push(msg.content)
+        }
+      }
+
+      if (calls === 0) {
+        calls += 1
+
+        return [
+          { id: 't_1', name: 'board_channels', arguments: {} },
+          { id: 't_2', name: 'board_read', arguments: { search: 'dec 18' } },
+        ]
+      }
+
+      return undefined
+    }
+
+    const board = createMemoryBoard({ channels: CHANNELS })
+
+    const looms = createLooms({
+      maxWakeIterations: 2_000,
+      modules: [
+        agent({ definitions: [inspector], llmPolicy: { toolCallsFor: script } }),
+        swarm({ definitions: [inspectSwarm], board }),
+      ],
+    })
+
+    try {
+      await ensureSwarm(looms, inspectSwarm, 'swarm_inspect', { board: 'inspect' })
+
+      await board.post({
+        by: 'guest',
+        byKind: 'person',
+        channel: 'inquiries',
+        text: 'Checking Dec 18 availability',
+      })
+
+      await looms.signal('swarm_inspect', [nudge()])
+
+      await until(
+        () =>
+          looms
+            .project('swarm_inspect', swarmStatus)
+            .then(
+              (view) =>
+                view.members.inspector?.activations === 1 &&
+                view.members.inspector.status === 'idle',
+            ),
+        'inspector finished activation',
+      )
+
+      expect(seenToolResults.some((raw) => raw.includes('"channel":"inquiries"'))).toBe(true)
+      expect(seenToolResults.some((raw) => raw.includes('Checking Dec 18 availability'))).toBe(true)
     } finally {
       await looms.stop()
     }

@@ -43,6 +43,8 @@ export const SwarmActivationSchema = Schema.Struct({
   runId: Schema.String,
   events: Schema.Finite,
   at: Schema.Finite,
+  /** Board event cursors that triggered this activation, when recorded. */
+  cursors: Schema.optional(Schema.Array(Schema.String)),
 })
 export type SwarmActivation = Schema.Schema.Type<typeof SwarmActivationSchema>
 
@@ -70,6 +72,7 @@ export const SwarmRosterEntrySchema = Schema.Struct({
   name: Schema.String,
   description: Schema.optional(Schema.String),
   channels: Schema.Array(Schema.String),
+  canWake: Schema.optional(Schema.Array(Schema.String)),
 })
 export type SwarmRosterEntry = Schema.Schema.Type<typeof SwarmRosterEntrySchema>
 
@@ -147,13 +150,18 @@ export const swarmStatus = swarmModule.projection({
         }
 
       case 'swarm.member.activated': {
-        const { member, runId, events, at, activation } = event.payload
+        const { member, runId, events, at, activation, cursors } = event.payload
 
         if ((event.payload.generation ?? 1) !== state.generation) {
           return state
         }
 
-        const recent = [...state.recent, { member, runId, events, at }]
+        const entry: SwarmActivation =
+          cursors !== undefined
+            ? { member, runId, events, at, cursors: [...cursors] }
+            : { member, runId, events, at }
+
+        const recent = [...state.recent, entry]
 
         return {
           ...state,
@@ -254,15 +262,22 @@ export const swarmStatus = swarmModule.projection({
           return state
         }
 
-        const roster: SwarmRosterEntry[] = event.payload.members.map((member) =>
-          member.description === undefined
-            ? { name: member.name, channels: [...(member.channels ?? [])] }
-            : {
-                name: member.name,
-                description: member.description,
-                channels: [...(member.channels ?? [])],
-              },
-        )
+        const roster: SwarmRosterEntry[] = event.payload.members.map((member) => {
+          let entry: SwarmRosterEntry = {
+            name: member.name,
+            channels: [...(member.channels ?? [])],
+          }
+
+          if (member.description !== undefined) {
+            entry = { ...entry, description: member.description }
+          }
+
+          if (member.canWake !== undefined) {
+            entry = { ...entry, canWake: [...member.canWake] }
+          }
+
+          return entry
+        })
 
         return {
           ...state,

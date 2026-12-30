@@ -52,8 +52,30 @@ export const ChannelConfigSchema = Schema.Struct({
   writers: Schema.optional(ChannelWritersSchema),
   /** For `knowledge` channels: whether human edits wake channel subscribers (default `true`). */
   wakeOnHumanWrite: Schema.optional(Schema.Boolean),
+  /** When `true`, the channel is read-only/frozen; history stays readable but new writes are refused. */
+  archived: Schema.optional(Schema.Boolean),
 })
 export type ChannelConfig = Schema.Schema.Type<typeof ChannelConfigSchema>
+
+export const BoardChannelSummarySchema = Schema.Struct({
+  channel: Schema.String,
+  mode: ChannelModeSchema,
+  description: Schema.optional(Schema.String),
+  archived: Schema.optional(Schema.Boolean),
+  /** Number of root threads/documents in the channel. */
+  threads: Schema.Finite,
+  /** Total messages in the channel (roots and replies). */
+  messages: Schema.Finite,
+  /** Number of root threads currently `waiting_on_human`. */
+  waitingThreads: Schema.Finite,
+  /** Epoch ms of the most recent message, or null when empty. */
+  lastAt: Schema.NullOr(Schema.Finite),
+  /** Author of the most recent message, or null when empty. */
+  lastBy: Schema.NullOr(Schema.String),
+  /** Short headline/excerpt of the most recent message, or null when empty. */
+  lastSummary: Schema.optional(Schema.NullOr(Schema.String)),
+})
+export type BoardChannelSummary = Schema.Schema.Type<typeof BoardChannelSummarySchema>
 
 export const BoardReactionsSchema = Schema.Record(Schema.String, Schema.Array(Schema.String))
 export type BoardReactions = Schema.Schema.Type<typeof BoardReactionsSchema>
@@ -69,6 +91,10 @@ export const BoardMessageSchema = Schema.Struct({
   byKind: Schema.optional(AuthorKindSchema),
   /** The root message of the thread, or null when this message is a root. */
   re: Schema.NullOr(Schema.String),
+  /** The specific message inside the thread this reply answered (may equal `re` or a prior reply). */
+  replyTo: Schema.optional(Schema.NullOr(Schema.String)),
+  /** The author of `replyTo`, carried so readers do not need an extra lookup. */
+  replyToBy: Schema.optional(Schema.NullOr(Schema.String)),
   /** Names written as `@name` in `text`. Used for display/search, not agent waking. */
   mentions: Schema.Array(Schema.String),
   /** Explicit member names requested to wake. Decoupled from prose `mentions`. */
@@ -220,6 +246,7 @@ export const BoardErrorCodeSchema = Schema.Union([
   Schema.Literal('claim_lost'),
   Schema.Literal('cursor_unknown'),
   Schema.Literal('channel_read_only'),
+  Schema.Literal('channel_archived'),
   Schema.Literal('replies_not_allowed'),
   Schema.Literal('updates_not_allowed'),
   Schema.Literal('tasks_not_allowed'),
@@ -333,6 +360,12 @@ export interface MessageQuery {
   readonly rootsOnly?: boolean
   /** Every pair must be on the message. */
   readonly labels?: BoardLabels
+  /** Case-insensitive substring match against `text`, `summary`, or `slug`. */
+  readonly search?: string
+  /** Only messages with `createdAt >= since` (epoch ms). */
+  readonly since?: number
+  /** Only messages with `createdAt < before` (epoch ms). */
+  readonly before?: number
   /** Only messages after the one with this id. */
   readonly after?: string
   /** At most this many. Without `after` these are the latest matches. Default 50. */
@@ -461,6 +494,8 @@ export interface MessageBoard {
   setThreadStatus?(input: ThreadStatusInput): Promise<BoardMessage>
   /** Configured channel physics for this board. */
   channels?(): Promise<readonly ChannelConfig[]>
+  /** Per-channel activity and metadata summaries, most recently active first. */
+  channelSummaries?(): Promise<readonly BoardChannelSummary[]>
 }
 
 /** The run a board call is made from: the swarm's run, a member's run, or a run that used a step. */
@@ -523,6 +558,7 @@ export interface ResolvedChannelConfig {
   readonly maxWake: number
   readonly writers: ChannelWriters
   readonly wakeOnHumanWrite: boolean
+  readonly archived: boolean
 }
 
 export function effectiveMaxPeerHops(config: Pick<ChannelConfig, 'mode' | 'maxPeerHops'>): number {
@@ -583,6 +619,7 @@ export function resolveChannelConfig(
     maxWake: effectiveMaxWake({ mode, maxWake: matched?.maxWake }),
     writers: matched?.writers ?? 'any',
     wakeOnHumanWrite: matched?.wakeOnHumanWrite ?? mode === 'knowledge',
+    archived: matched?.archived === true,
   }
 
   return matched?.description !== undefined

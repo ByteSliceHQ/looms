@@ -17,6 +17,7 @@ import {
   parseMentions,
   resolveChannelConfig,
   type AuthorKind,
+  type BoardChannelSummary,
   type BoardErrorCode,
   type BoardEvent,
   type BoardEventType,
@@ -98,6 +99,8 @@ function checkSlug(slug: string | undefined): string | null {
 }
 
 function matchesMessage(message: BoardMessage, query: MessageQuery): boolean {
+  const needle = query.search?.trim().toLowerCase()
+
   return (
     (query.id === undefined || message.id === query.id) &&
     (query.channel === undefined || channelMatches(query.channel, message.channel)) &&
@@ -107,8 +110,21 @@ function matchesMessage(message: BoardMessage, query: MessageQuery): boolean {
     (query.slug === undefined || message.slug === query.slug) &&
     (query.threadStatus === undefined || message.threadStatus === query.threadStatus) &&
     (query.rootsOnly !== true || message.re === null) &&
+    (query.since === undefined || message.createdAt >= query.since) &&
+    (query.before === undefined || message.createdAt < query.before) &&
+    (needle === undefined ||
+      needle === '' ||
+      message.text.toLowerCase().includes(needle) ||
+      (message.summary?.toLowerCase().includes(needle) ?? false) ||
+      (message.slug?.toLowerCase().includes(needle) ?? false)) &&
     Object.entries(query.labels ?? {}).every(([key, value]) => message.labels[key] === value)
   )
+}
+
+function summarizeHeadline(message: BoardMessage): string {
+  const raw = message.summary?.trim() || message.text.split('\n', 1)[0]?.trim() || ''
+
+  return raw.length > 140 ? `${raw.slice(0, 140)}…` : raw
 }
 
 function matchesTask(task: BoardTask, query: TaskQuery): boolean {
@@ -240,6 +256,8 @@ export function createMemoryBoard(options: MemoryBoardOptions = {}): MessageBoar
     readonly summary: string | null
     readonly slug: string | null
     readonly re: string | null
+    readonly replyTo: string | null
+    readonly replyToBy: string | null
     readonly wake: readonly string[]
     readonly threadStatus: ThreadStatus | null
     readonly peerHops: number
@@ -278,6 +296,8 @@ export function createMemoryBoard(options: MemoryBoardOptions = {}): MessageBoar
       by: input.by,
       byKind: input.byKind,
       re: input.re,
+      replyTo: input.replyTo,
+      replyToBy: input.replyToBy,
       mentions: parseMentions(input.text),
       wake: [...input.wake],
       slug: input.slug,
@@ -386,6 +406,13 @@ export function createMemoryBoard(options: MemoryBoardOptions = {}): MessageBoar
           }
 
           return existingByKey
+        }
+
+        if (config.archived) {
+          refuse(
+            'channel_archived',
+            `Channel "${input.channel}" is archived and does not accept new writes`,
+          )
         }
 
         if (!canWriteToChannel(config, input.by, byKind)) {
@@ -499,6 +526,8 @@ export function createMemoryBoard(options: MemoryBoardOptions = {}): MessageBoar
           summary,
           slug,
           re: null,
+          replyTo: null,
+          replyToBy: null,
           wake,
           threadStatus,
           peerHops,
@@ -536,6 +565,13 @@ export function createMemoryBoard(options: MemoryBoardOptions = {}): MessageBoar
           }
 
           return existingByKey
+        }
+
+        if (config.archived) {
+          refuse(
+            'channel_archived',
+            `Channel "${root.channel}" is archived and its thread status cannot be changed`,
+          )
         }
 
         if (config.mode === 'knowledge' || config.mode === 'log') {
@@ -601,6 +637,8 @@ export function createMemoryBoard(options: MemoryBoardOptions = {}): MessageBoar
           summary: null,
           slug: null,
           re: rootId,
+          replyTo: target.id,
+          replyToBy: target.by,
           wake,
           threadStatus: null,
           peerHops: 0,
@@ -650,6 +688,13 @@ export function createMemoryBoard(options: MemoryBoardOptions = {}): MessageBoar
         const current = requireMessage(input.message)
         const byKind: AuthorKind = input.byKind ?? 'person'
         const config = resolveChannelConfig(channelConfigs, current.channel)
+
+        if (config.archived) {
+          refuse(
+            'channel_archived',
+            `Channel "${current.channel}" is archived and cannot be updated`,
+          )
+        }
 
         if (config.mode === 'log') {
           refuse('updates_not_allowed', `Channel "${current.channel}" (log) is append-only`)
@@ -750,6 +795,15 @@ export function createMemoryBoard(options: MemoryBoardOptions = {}): MessageBoar
         }
 
         const current = requireMessage(input.message)
+        const config = resolveChannelConfig(channelConfigs, current.channel)
+
+        if (config.archived) {
+          refuse(
+            'channel_archived',
+            `Channel "${current.channel}" is archived and does not accept reactions`,
+          )
+        }
+
         const existing = current.reactions ?? {}
         const actors = new Set(existing[reaction] ?? [])
 
@@ -793,6 +847,13 @@ export function createMemoryBoard(options: MemoryBoardOptions = {}): MessageBoar
         const byKind: AuthorKind = input.byKind ?? 'person'
         const config = resolveChannelConfig(channelConfigs, root.channel)
 
+        if (config.archived) {
+          refuse(
+            'channel_archived',
+            `Channel "${root.channel}" is archived and its thread status cannot be changed`,
+          )
+        }
+
         if (config.mode === 'knowledge' || config.mode === 'log') {
           refuse(
             'invalid_input',
@@ -833,9 +894,118 @@ export function createMemoryBoard(options: MemoryBoardOptions = {}): MessageBoar
 
     channels: () => call(() => [...channelConfigs]),
 
+    channelSummaries: () =>
+      call(() => {
+        const stats = new Map<
+          string,
+          {
+            threads: number
+            messages: number
+            waitingThreads: number
+            lastAt: number | null
+            lastBy: string | null
+            lastSummary: string | null
+          }
+        >()
+
+        for (const config of channelConfigs) {
+          if (!config.name.endsWith('/')) {
+            stats.set(config.name, {
+              threads: 0,
+              messages: 0,
+              waitingThreads: 0,
+              lastAt: null,
+              lastBy: null,
+              lastSummary: null,
+            })
+          }
+        }
+
+        for (const message of messages.values()) {
+          const entry = stats.get(message.channel) ?? {
+            threads: 0,
+            messages: 0,
+            waitingThreads: 0,
+            lastAt: null,
+            lastBy: null,
+            lastSummary: null,
+          }
+
+          entry.messages += 1
+
+          if (message.re === null) {
+            entry.threads += 1
+
+            if (message.threadStatus === 'waiting_on_human') {
+              entry.waitingThreads += 1
+            }
+          }
+
+          const messageAt = message.updatedAt ?? message.createdAt
+
+          if (entry.lastAt === null || messageAt >= entry.lastAt) {
+            entry.lastAt = messageAt
+            entry.lastBy = message.updatedBy ?? message.by
+            entry.lastSummary = summarizeHeadline(message)
+          }
+
+          stats.set(message.channel, entry)
+        }
+
+        const summaries: BoardChannelSummary[] = [...stats.entries()].map(([channel, entry]) => {
+          const config = resolveChannelConfig(channelConfigs, channel)
+
+          let summary: BoardChannelSummary = {
+            channel,
+            mode: config.mode,
+            threads: entry.threads,
+            messages: entry.messages,
+            waitingThreads: entry.waitingThreads,
+            lastAt: entry.lastAt,
+            lastBy: entry.lastBy,
+            lastSummary: entry.lastSummary,
+          }
+
+          if (config.description !== undefined) {
+            summary = { ...summary, description: config.description }
+          }
+
+          if (config.archived) {
+            summary = { ...summary, archived: true }
+          }
+
+          return summary
+        })
+
+        return summaries.toSorted((left, right) => {
+          if (left.lastAt !== null && right.lastAt !== null && left.lastAt !== right.lastAt) {
+            return right.lastAt - left.lastAt
+          }
+
+          if (left.lastAt !== null && right.lastAt === null) {
+            return -1
+          }
+
+          if (left.lastAt === null && right.lastAt !== null) {
+            return 1
+          }
+
+          return left.channel.localeCompare(right.channel)
+        })
+      }),
+
     label: (input) =>
       call(() => {
         const message = requireMessage(input.message)
+        const config = resolveChannelConfig(channelConfigs, message.channel)
+
+        if (config.archived) {
+          refuse(
+            'channel_archived',
+            `Channel "${message.channel}" is archived and its labels cannot be changed`,
+          )
+        }
+
         const set = checkLabels(input.set)
 
         for (const key of input.unset ?? []) {
@@ -864,7 +1034,12 @@ export function createMemoryBoard(options: MemoryBoardOptions = {}): MessageBoar
 
     messages: (query = {}) =>
       call(() => {
-        const limit = query.limit ?? DEFAULT_MESSAGE_LIMIT
+        const limit = Math.max(0, Math.trunc(query.limit ?? DEFAULT_MESSAGE_LIMIT))
+
+        if (limit === 0) {
+          return []
+        }
+
         const all = [...messages.values()]
         const start = query.after === undefined ? 0 : all.indexOf(requireMessage(query.after)) + 1
         const matched = all.slice(start).filter((message) => matchesMessage(message, query))
@@ -874,7 +1049,28 @@ export function createMemoryBoard(options: MemoryBoardOptions = {}): MessageBoar
 
     createTask: (input) =>
       call(() => {
+        const existingByKey =
+          input.key === undefined ? undefined : messages.get(keys.get(input.key) ?? '')
+
+        if (existingByKey) {
+          if (existingByKey.channel !== input.channel || existingByKey.re !== null) {
+            refuse('duplicate_key', `Key "${input.key ?? ''}" was already used elsewhere`)
+          }
+
+          return (
+            tasks.get(existingByKey.id) ??
+            refuse('duplicate_key', `Key "${input.key ?? ''}" belongs to a plain message`)
+          )
+        }
+
         const config = resolveChannelConfig(channelConfigs, input.channel)
+
+        if (config.archived) {
+          refuse(
+            'channel_archived',
+            `Channel "${input.channel}" is archived and does not allow tasks`,
+          )
+        }
 
         if (config.mode !== 'threads') {
           refuse(
@@ -899,6 +1095,8 @@ export function createMemoryBoard(options: MemoryBoardOptions = {}): MessageBoar
           summary: null,
           slug: null,
           re: null,
+          replyTo: null,
+          replyToBy: null,
           wake: parseMentions(input.text),
           threadStatus: 'open',
           peerHops: 0,
@@ -938,11 +1136,13 @@ export function createMemoryBoard(options: MemoryBoardOptions = {}): MessageBoar
       }),
 
     tasks: (query = {}) =>
-      call(() =>
-        [...tasks.values()]
-          .filter((task) => matchesTask(task, query))
-          .slice(0, query.limit ?? DEFAULT_TASK_LIMIT),
-      ),
+      call(() => {
+        const limit = Math.max(0, Math.trunc(query.limit ?? DEFAULT_TASK_LIMIT))
+
+        return limit === 0
+          ? []
+          : [...tasks.values()].filter((task) => matchesTask(task, query)).slice(0, limit)
+      }),
 
     claim: (input) =>
       call(() => {
@@ -1015,6 +1215,14 @@ export function createMemoryBoard(options: MemoryBoardOptions = {}): MessageBoar
     reopen: (input) =>
       call(() => {
         const task = requireTask(input.task)
+        const config = resolveChannelConfig(channelConfigs, task.channel)
+
+        if (config.archived) {
+          refuse(
+            'channel_archived',
+            `Channel "${task.channel}" is archived and tasks cannot be reopened`,
+          )
+        }
 
         if (task.state !== 'blocked' && !isFinishedTask(task.state)) {
           refuse('task_not_ready', `Task "${task.id}" is ${task.state} and cannot be reopened`)
@@ -1058,7 +1266,7 @@ export function createMemoryBoard(options: MemoryBoardOptions = {}): MessageBoar
 
     events: (query = {}) =>
       call(() => {
-        const limit = query.limit ?? DEFAULT_EVENT_LIMIT
+        const limit = Math.max(0, Math.trunc(query.limit ?? DEFAULT_EVENT_LIMIT))
         const start = query.after === undefined ? 0 : positionOf(query.after)
 
         if (start === null) {

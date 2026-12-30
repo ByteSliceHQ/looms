@@ -4,6 +4,7 @@ import type { BoardResolver, MessageBoard } from './board'
 import type { SwarmDefinition } from './definitions'
 import {
   activateEffect,
+  channelsEffect,
   claimTaskEffect,
   createTaskEffect,
   labelEffect,
@@ -57,6 +58,7 @@ export function swarm(options: SwarmModuleOptions = {}) {
       react: reactEffect,
       setThreadStatus: setThreadStatusEffect,
       read: readEffect,
+      channels: channelsEffect,
       view: viewEffect,
       label: labelEffect,
       createTask: createTaskEffect,

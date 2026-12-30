@@ -7,7 +7,10 @@ import { foldLive } from '@looms/react'
 import type { BoardEvent, BoardMessage, BoardTask } from '../board'
 import { BoardPulledPayloadSchema } from '../events'
 import {
+  activationEvents,
   applyEvents,
+  boardAt,
+  boardCommunicationGraph,
   boardTaskGroups,
   boardThreads,
   emptyBoard,
@@ -252,5 +255,84 @@ describe('applyEvents', () => {
     expect(boardThreads(state).length).toBe(3)
     // Quadratic folding took about 4.7 s here; linear folding takes tens of milliseconds.
     expect(elapsed).toBeLessThan(500)
+  })
+})
+
+describe('boardAt, activationEvents, and boardCommunicationGraph', () => {
+  test('slices board state for replay and computes communication graph + provenance', () => {
+    const partial = boardAt(board, 2)
+
+    expect(partial.events.length).toBe(2)
+    expect(partial.messageOrder.length).toBeLessThanOrEqual(board.messageOrder.length)
+    expect(boardAt(board, board.events.length)).toBe(board)
+
+    const graph = boardCommunicationGraph(board)
+
+    expect(graph.stats.totalMessages).toBeGreaterThan(0)
+    expect(graph.channels.some((ch) => ch.name === 'support')).toBe(true)
+    expect(graph.actors.some((actor) => actor.name === 'triage')).toBe(true)
+    expect(graph.edges.length).toBeGreaterThan(0)
+
+    const firstCursor = board.events[0]?.cursor ?? ''
+    const matched = activationEvents(board, [firstCursor])
+
+    expect(matched.length).toBe(1)
+    expect(matched[0]?.cursor).toBe(firstCursor)
+  })
+
+  test('includes task-only channels and respects roster canWake when building wake edges', () => {
+    const custom = applyEvents(emptyBoard, 'ops', [
+      {
+        cursor: 'c1',
+        type: 'message.posted',
+        at: 1_000,
+        by: 'concierge',
+        message: {
+          id: 'msg_1',
+          channel: 'inquiries',
+          text: 'Checking with rate-keeper and exec',
+          by: 'concierge',
+          byKind: 'member',
+          re: null,
+          mentions: ['rate-keeper', 'exec'],
+          wake: ['rate-keeper', 'exec'],
+          labels: {},
+          attachments: [],
+          createdAt: 1_000,
+        },
+      },
+      {
+        cursor: 'c2',
+        type: 'task.created',
+        at: 2_000,
+        by: 'concierge',
+        task: {
+          id: 'task_1',
+          channel: 'queue-only',
+          text: 'Process refund',
+          by: 'concierge',
+          for: 'exec',
+          needs: [],
+          state: 'ready',
+          holder: null,
+          epoch: 0,
+          leaseUntil: null,
+          note: null,
+          createdAt: 2_000,
+          updatedAt: 2_000,
+        },
+      },
+    ])
+
+    const graph = boardCommunicationGraph(custom, [
+      { name: 'concierge', canWake: ['rate-keeper'] },
+      { name: 'rate-keeper' },
+      { name: 'exec' },
+    ])
+
+    expect(graph.channels.some((ch) => ch.name === 'queue-only')).toBe(true)
+    expect(graph.edges.some((edge) => edge.kind === 'wake' && edge.to === 'rate-keeper')).toBe(true)
+    expect(graph.edges.some((edge) => edge.kind === 'wake' && edge.to === 'exec')).toBe(false)
+    expect(graph.edges.some((edge) => edge.kind === 'task' && edge.to === 'exec')).toBe(false)
   })
 })
