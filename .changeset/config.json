@@ -12,6 +12,7 @@
     "@looms/agent",
     "@looms/ai-vercel",
     "@looms/approval",
+    "@looms/bot",
     "@looms/cli",
     "@looms/client",
     "@looms/cloudflare",

@@ -140,14 +140,17 @@
         "packages/workflow/src/**/*.ts",
         "packages/approval/src/**/*.ts",
         "packages/schedule/src/**/*.ts",
-        "packages/swarm/src/**/*.ts"
+        "packages/swarm/src/**/*.ts",
+        "packages/bot/src/**/*.ts"
       ],
       "excludeFiles": [
         "packages/agent/src/debugger/**",
         "packages/workflow/src/debugger/**",
         "packages/approval/src/debugger/**",
         "packages/schedule/src/debugger/**",
-        "packages/swarm/src/debugger/**"
+        "packages/swarm/src/debugger/**",
+        "packages/bot/src/debugger/**",
+        "packages/bot/src/react/**"
       ],
       "rules": {
         "no-restricted-imports": [

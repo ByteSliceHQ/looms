@@ -98,31 +98,34 @@ Recovery may repeat an external action if its outcome was not recorded before a 
 
 Looms publishes as one package. Explicit subpaths keep browser, server, provider, and storage boundaries clear. Migrate an old import by changing `@looms/<module>` to `@swirls/looms/<module>`; install only `@swirls/looms`.
 
-| Module                            | Use it for                                                     |
-| --------------------------------- | -------------------------------------------------------------- |
-| `@swirls/looms/runtime`           | `createLooms`, processing, and the HTTP host                   |
-| `@swirls/looms/actor`             | Local actor cells and one writer per run                       |
-| `@swirls/looms/cloudflare`        | Cloudflare Durable Object hosting                              |
-| `@swirls/looms/agent`             | Agent definitions, tools, and conversation projections         |
-| `@swirls/looms/agent/debugger`    | Agent chat, token usage, and agent event summaries             |
-| `@swirls/looms/workflow`          | DAG workflow definitions                                       |
-| `@swirls/looms/workflow/debugger` | Workflow node view and workflow event summaries                |
-| `@swirls/looms/approval`          | Human approval gates and decisions                             |
-| `@swirls/looms/approval/debugger` | Approval decisions and approval event summaries                |
-| `@swirls/looms/schedule`          | Cron, interval, and one-shot schedules that start a run        |
-| `@swirls/looms/schedule/debugger` | Schedule status, upcoming fires, and schedule event summaries  |
-| `@swirls/looms/swarm`             | Agent swarms that coordinate through a pluggable message board |
-| `@swirls/looms/core`              | Custom modules, events, effects, and projections               |
-| `@swirls/looms/client`            | HTTP client                                                    |
-| `@swirls/looms/react`             | React hooks and live run stores                                |
-| `@swirls/looms/debugger`          | Debugger kit. Modules add views from their `/debugger` subpath |
-| `@swirls/looms/debugger/server`   | `debuggerUi()` serves the debugger from a Bun or Node host     |
-| `@swirls/looms/evaluator`         | Typed evaluations that branch agents and workflows             |
-| `@swirls/looms/s2`                | S2 event storage, snapshots, and projection support            |
-| `@swirls/looms/ai-vercel`         | Vercel AI SDK model adapters                                   |
-| `@swirls/looms/projectors`        | Cross-run indexes                                              |
-| `@swirls/looms/testing`           | Runtime and replay helpers for module authors                  |
-| `@swirls/looms/cli`               | Inspecting and approving runs from a terminal                  |
+| Module                            | Use it for                                                           |
+| --------------------------------- | -------------------------------------------------------------------- |
+| `@swirls/looms/runtime`           | `createLooms`, processing, and the HTTP host                         |
+| `@swirls/looms/actor`             | Local actor cells and one writer per run                             |
+| `@swirls/looms/cloudflare`        | Cloudflare Durable Object hosting                                    |
+| `@swirls/looms/agent`             | Agent definitions, tools, and conversation projections               |
+| `@swirls/looms/agent/debugger`    | Agent chat, token usage, and agent event summaries                   |
+| `@swirls/looms/workflow`          | DAG workflow definitions                                             |
+| `@swirls/looms/workflow/debugger` | Workflow node view and workflow event summaries                      |
+| `@swirls/looms/approval`          | Human approval gates and decisions                                   |
+| `@swirls/looms/approval/debugger` | Approval decisions and approval event summaries                      |
+| `@swirls/looms/schedule`          | Cron, interval, and one-shot schedules that start a run              |
+| `@swirls/looms/schedule/debugger` | Schedule status, upcoming fires, and schedule event summaries        |
+| `@swirls/looms/swarm`             | Agent swarms that coordinate through a pluggable message board       |
+| `@swirls/looms/bot`               | Long-lived conversational bots with pluggable memory and delegations |
+| `@swirls/looms/bot/debugger`      | Bot status, active turns, delegations, watches, and event summaries  |
+| `@swirls/looms/bot/react`         | Live React hook for bot status and active turn streaming             |
+| `@swirls/looms/core`              | Custom modules, events, effects, and projections                     |
+| `@swirls/looms/client`            | HTTP client                                                          |
+| `@swirls/looms/react`             | React hooks and live run stores                                      |
+| `@swirls/looms/debugger`          | Debugger kit. Modules add views from their `/debugger` subpath       |
+| `@swirls/looms/debugger/server`   | `debuggerUi()` serves the debugger from a Bun or Node host           |
+| `@swirls/looms/evaluator`         | Typed evaluations that branch agents and workflows                   |
+| `@swirls/looms/s2`                | S2 event storage, snapshots, and projection support                  |
+| `@swirls/looms/ai-vercel`         | Vercel AI SDK model adapters                                         |
+| `@swirls/looms/projectors`        | Cross-run indexes                                                    |
+| `@swirls/looms/testing`           | Runtime and replay helpers for module authors                        |
+| `@swirls/looms/cli`               | Inspecting and approving runs from a terminal                        |
 
 ## Explore locally
 
