@@ -57,6 +57,18 @@
       "types": "./dist/approval/debugger/index.d.ts",
       "import": "./dist/approval/debugger/index.js"
     },
+    "./bot": {
+      "types": "./dist/bot/index.d.ts",
+      "import": "./dist/bot/index.js"
+    },
+    "./bot/debugger": {
+      "types": "./dist/bot/debugger/index.d.ts",
+      "import": "./dist/bot/debugger/index.js"
+    },
+    "./bot/react": {
+      "types": "./dist/bot/react/index.d.ts",
+      "import": "./dist/bot/react/index.js"
+    },
     "./cli": {
       "types": "./dist/cli/index.d.ts",
       "import": "./dist/cli/index.js"
@@ -233,6 +245,7 @@
     "@looms/agent": "workspace:*",
     "@looms/ai-vercel": "workspace:*",
     "@looms/approval": "workspace:*",
+    "@looms/bot": "workspace:*",
     "@looms/cli": "workspace:*",
     "@looms/client": "workspace:*",
     "@looms/cloudflare": "workspace:*",

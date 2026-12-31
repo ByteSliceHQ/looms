@@ -126,7 +126,7 @@ try {
   const uiImport =
     /\b(?:from|import)\s*\(?\s*['"](?:react(?:\/[^'"]*)?|[^'"]*\/(?:react|debugger)(?:\/[^'"]*)?)['"]/
 
-  for (const entry of ['agent', 'approval', 'schedule', 'swarm', 'workflow']) {
+  for (const entry of ['agent', 'approval', 'bot', 'schedule', 'swarm', 'workflow']) {
     const entryRoot = join(packageRoot, 'dist', entry)
 
     for (const file of new Bun.Glob('**/*.js').scanSync(entryRoot)) {
@@ -188,6 +188,9 @@ try {
     '@swirls/looms/ai-vercel',
     '@swirls/looms/approval',
     '@swirls/looms/approval/debugger',
+    '@swirls/looms/bot',
+    '@swirls/looms/bot/debugger',
+    '@swirls/looms/bot/react',
     '@swirls/looms/client',
     '@swirls/looms/core',
     '@swirls/looms/debugger',

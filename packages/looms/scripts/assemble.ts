@@ -11,6 +11,7 @@ const modules = [
   'agent',
   'ai-vercel',
   'approval',
+  'bot',
   'cli',
   'client',
   'cloudflare',
