@@ -8,10 +8,10 @@ import {
   DEFAULT_DEFINITION_VERSION,
   DEFAULT_SNAPSHOT_EVERY,
   staticDefinitionResolver,
-  descendantThreadIds,
   EventStoreTag,
   foldRun,
   hasEntries,
+  interruptedThreadIds,
   InvalidRunAttributesError,
   isRunTerminal,
   runAttributeIssues,
@@ -23,12 +23,10 @@ import {
   replayTo,
   summarizeRun,
   type AnyRuntimeModule,
-  type EventInput,
   type EventOrigin,
   type RunLauncher,
   type RunStartedPayload,
   type RunState,
-  type SignalInterruptRule,
   type TraceContext,
 } from '@looms/core'
 
@@ -100,29 +98,6 @@ import type { CreateRuntimeOptions, LoomsRuntime, StartRunArgs } from './types'
 
 function currentTimeMillis(): number {
   return Math.floor(performance.timeOrigin + performance.now())
-}
-
-/** Threads whose in-process effects an admitted signal interrupts: each named one and its subtree. */
-function interruptedThreadIds(
-  events: readonly EventInput[],
-  rules: readonly SignalInterruptRule[],
-  state: RunState,
-): ReadonlySet<string> {
-  const named = events.flatMap((event) => {
-    const payload = Predicate.isObject(event.payload) ? event.payload : {}
-
-    const cancelled =
-      event.type === 'runtime.thread.cancel.requested' && Predicate.isString(payload.threadId)
-        ? [payload.threadId]
-        : []
-
-    // A signal without a thread id is delivered to the root thread, so the rules see it there.
-    const delivered = { ...event, threadId: event.threadId ?? state.rootThreadId }
-
-    return [...cancelled, ...rules.flatMap((rule) => rule(delivered))]
-  })
-
-  return new Set(named.flatMap((threadId) => [threadId, ...descendantThreadIds(state, threadId)]))
 }
 
 const DEFAULT_RUN_CACHE_SIZE = 0

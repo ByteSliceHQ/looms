@@ -21,7 +21,12 @@ wakes and re-attempts the effect, as it does on any wake that finds an attempt
 still open. A lost attempt counts against the effect's `maxAttempts`, or
 against three attempts when the effect has no retry policy. Once none remain
 the effect fails, so an effect that takes its isolate down every time ends
-instead of repeating. This costs one or two alarm writes per wake that
+instead of repeating. A deployment that ends an attempt counts like any other
+loss, because the host cannot tell them apart: give an effect that runs across
+deployments a higher `maxAttempts`. An attempt that a signal ended, such as
+stopping or steering an agent, is not a lost one. The count starts again when a
+signal interrupts the effect, and when its thread asks for it again after
+dropping it. This costs one or two alarm writes per wake that
 runs an in-process effect. Other hosts opt in by implementing
 `WakeScheduler.keepAlive`; the default in-process scheduler does not, because
 its timers are lost with the process.
