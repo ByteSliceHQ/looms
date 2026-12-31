@@ -9,9 +9,10 @@ import {
 } from './effects'
 import type { EventEnvelope } from './envelope'
 import { createEffectId, typeIds, type LoomsIds } from './ids'
+import { interruptedThreadIds } from './interrupts'
 import { childSettledKey, readRunLaunchSource } from './launcher'
 import { matchesWait } from './match'
-import { DEFAULT_DEFINITION_VERSION } from './module'
+import { DEFAULT_DEFINITION_VERSION, type SignalInterruptRule } from './module'
 import { readAttributes } from './run-context'
 import type { ThreadRecord, OutstandingEffect, RunState, WaitRecord } from './state'
 import { completedRunStatus, emptyRunState } from './state'
@@ -23,6 +24,8 @@ export interface FoldRegistry {
   readonly threads: ReadonlyMap<string, ThreadDefinition>
   /** The id format reducers see as `ctx.ids`. Defaults to `typeIds`. */
   readonly ids?: LoomsIds
+  /** Which signals interrupt a thread's effects. An attempt a signal ended is not a lost one. */
+  readonly interruptRules?: readonly SignalInterruptRule[]
 }
 
 const decodeWaitCondition = Schema.decodeUnknownOption(WaitConditionSchema)
@@ -897,6 +900,48 @@ function forgetCompletedEffects(
 }
 
 /**
+ * Start the attempt count again for each effect this event made new work of: one its thread asks
+ * for after having dropped it, as a stopped agent does with its next message, and one whose
+ * running attempt a signal interrupted. Attempt numbers go on rising, so a late report from an
+ * earlier attempt is still told apart.
+ */
+function renewAttempts(
+  state: RunState,
+  event: EventEnvelope,
+  registry: FoldRegistry,
+  effectIdsBeforeDeliver: ReadonlySet<string>,
+): RunState {
+  const interrupted =
+    event.origin.type === 'external'
+      ? interruptedThreadIds([event], registry.interruptRules ?? [], state)
+      : new Set<string>()
+
+  const renewed = new Map(
+    state.outstandingEffects.flatMap(({ effectId, threadId }) => {
+      const execution = state.effectExecutions[effectId]
+
+      return execution &&
+        (!effectIdsBeforeDeliver.has(effectId) ||
+          (execution.status === 'running' && interrupted.has(threadId)))
+        ? [[effectId, execution.attempt] as const]
+        : []
+    }),
+  )
+
+  if (renewed.size === 0) {
+    return state
+  }
+
+  return {
+    ...state,
+    outstandingEffects: state.outstandingEffects.map((item) => {
+      const priorAttempts = renewed.get(item.effectId)
+      return priorAttempts === undefined ? item : { ...item, priorAttempts }
+    }),
+  }
+}
+
+/**
  * Fail the thread whose effect failed when nothing took the failure in hand: its reducer enabled
  * no new effect, and its definition does not declare `handlesEffectFailures`.
  */
@@ -979,6 +1024,7 @@ export function foldEvent(state: RunState, event: EventEnvelope, registry: FoldR
   next = applyProtocol(next, event, registry)
   const effectIdsBeforeDeliver = new Set(next.outstandingEffects.map((item) => item.effectId))
   next = deliver(next, event, registry, settled)
+  next = renewAttempts(next, event, registry, effectIdsBeforeDeliver)
   next = failUnhandledEffect(next, event, registry, effectIdsBeforeDeliver)
   return dropUnwaitedSettlements(next)
 }
