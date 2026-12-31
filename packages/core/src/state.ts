@@ -42,6 +42,11 @@ export interface OutstandingEffect {
   causingSeq: number
   causingEventId: string
   effect: RuntimeEffect
+  /**
+   * Attempts made before the thread last asked for this effect, or before a signal last
+   * interrupted it. They do not count against the attempts it has now. Absent when there are none.
+   */
+  priorAttempts?: number
 }
 
 export interface EffectExecutionRecord {
@@ -215,6 +220,7 @@ export const RunStateSchema = Schema.Struct({
       causingSeq: Schema.Finite,
       causingEventId: Schema.String,
       effect: RuntimeEffectSchema,
+      priorAttempts: Schema.optional(Schema.Finite),
     }),
   ),
   effectExecutions: Schema.Record(

@@ -4,6 +4,7 @@ import {
   composeModules,
   defineEffect,
   defineRuntimeModule,
+  typeIds,
   type EffectExecutionRecord,
   type RunState,
 } from '@looms/core'
@@ -13,7 +14,7 @@ import {
   planDeadlineTransitions,
   planTerminalCancellationTransitions,
 } from './deadline-transition-planner'
-import { retryBackoff } from './retry-policy'
+import { planAttemptFailure, retryBackoff } from './retry-policy'
 import type { EffectWorker } from './types'
 import { isWorkerEffect, planWorkerEffects } from './worker-effect-dispatch'
 
@@ -39,6 +40,27 @@ function runningState(overrides: Partial<RunState> = {}): RunState {
   }
 }
 
+/** Fails an attempt of an effect that made three before its thread last asked for it. */
+function failOnRequest(attempt: number) {
+  return planAttemptFailure({
+    runId: 'run_1',
+    item: {
+      effectId: 'effect_1',
+      threadId: 'thread_1',
+      causingSeq: 1,
+      causingEventId: 'evt_1',
+      effect: { type: 'job.work', tag: 'work' },
+      priorAttempts: 3,
+    },
+    attempt,
+    error: 'unavailable',
+    now: 1_000,
+    retry: { maxAttempts: 2, backoffMs: 20 },
+    origin: { type: 'system' },
+    ids: typeIds,
+  })
+}
+
 describe('retry policy', () => {
   test('applies defaults, exponential growth, and the maximum', () => {
     expect(retryBackoff({ maxAttempts: 4 }, 1)).toBe(100)
@@ -47,6 +69,13 @@ describe('retry policy', () => {
     expect(
       retryBackoff({ maxAttempts: 4, backoffMs: 20, backoffMultiplier: 3, maxBackoffMs: 100 }, 3),
     ).toBe(100)
+  })
+
+  test('counts attempts from when the thread last asked for the effect', () => {
+    const first = failOnRequest(4)
+    expect(first.retrying).toBe(true)
+    expect(first.event.payload).toMatchObject({ attempt: 4, nextAttemptAt: 1_020 })
+    expect(failOnRequest(5).retrying).toBe(false)
   })
 })
 

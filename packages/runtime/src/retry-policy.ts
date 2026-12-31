@@ -30,6 +30,11 @@ export function retryDelay(retry: RetryPolicy, attempt: number, retryAfterMs?: n
   return Math.max(backoff, retryAfterMs)
 }
 
+/** How many of the attempts an effect is allowed it has used once `attempt` ends. */
+export function attemptsUsed(item: OutstandingEffect, attempt: number): number {
+  return attempt - (item.priorAttempts ?? 0)
+}
+
 export interface AttemptFailurePlan {
   readonly event: EventEnvelope
   readonly retrying: boolean
@@ -50,8 +55,9 @@ export function planAttemptFailure(input: {
   readonly retryAfterMs?: number
 }): AttemptFailurePlan {
   const { runId, item, attempt, error, retry } = input
+  const used = attemptsUsed(item, attempt)
 
-  if (input.nonRetryable || !retry || attempt >= retry.maxAttempts) {
+  if (input.nonRetryable || !retry || used >= retry.maxAttempts) {
     return {
       event: createEffectFailedEvent(runId, item, error, {
         nonRetryable: input.nonRetryable === true,
@@ -70,7 +76,7 @@ export function planAttemptFailure(input: {
         payload: {
           effectId: item.effectId,
           attempt,
-          nextAttemptAt: input.now + retryDelay(retry, attempt, input.retryAfterMs),
+          nextAttemptAt: input.now + retryDelay(retry, used, input.retryAfterMs),
           error,
         },
         threadId: item.threadId,

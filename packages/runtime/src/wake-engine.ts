@@ -49,6 +49,7 @@ import {
 import { executeLocalEffects, type RunContext } from './local-effect-executor'
 import { notifyObserver, type RuntimeObserver } from './observer'
 import type { RuntimeRepository } from './repository'
+import { attemptsUsed } from './retry-policy'
 import {
   requestWakeAgain,
   type RunExecutionContexts,
@@ -771,6 +772,7 @@ export function createWakeEngine(options: WakeEngineOptions): LoomsRuntime['wake
             // An attempt left running by a wake that is gone (its process was lost, or the wake
             // failed) is re-attempted below. That counts against the effect's attempts, so an
             // effect that takes its process down every time fails instead of repeating forever.
+            // Attempts from before the thread asked again, or was interrupted, are not counted.
             const exhausted = outstanding.flatMap((item) => {
               const execution = state.effectExecutions[item.effectId]
 
@@ -786,7 +788,7 @@ export function createWakeEngine(options: WakeEngineOptions): LoomsRuntime['wake
                 registry.effects.get(item.effect.type)?.retry?.maxAttempts ??
                 DEFAULT_LOST_ATTEMPT_LIMIT
 
-              return execution.attempt >= limit
+              return attemptsUsed(item, execution.attempt) >= limit
                 ? [
                     createEffectFailedEvent(
                       runId,
