@@ -53,6 +53,12 @@ export interface SwarmMember {
    * something new. Defaults to `DEFAULT_ACTIVATION_RETRIES`; 0 never wakes it again.
    */
   readonly retries?: number
+  /**
+   * Optional wake topology allowlist: member names this member is permitted to wake via explicit
+   * `wake` (or `@mention` fallback). When omitted, the member may wake any teammate. An empty
+   * array prevents the member from directly waking teammates.
+   */
+  readonly canWake?: readonly string[]
 }
 
 /** Serializable reference to the definition a swarm member launches. */
@@ -71,6 +77,7 @@ export const SwarmMemberConfigSchema = Schema.Struct({
   channels: Schema.optional(Schema.Array(Schema.String)),
   restMs: Schema.optional(Schema.Finite),
   retries: Schema.optional(Schema.Finite),
+  canWake: Schema.optional(Schema.Array(Schema.String)),
 })
 export type SwarmMemberConfig = Schema.Schema.Type<typeof SwarmMemberConfigSchema>
 
@@ -97,6 +104,10 @@ export function toMemberConfig(member: SwarmMember): SwarmMemberConfig {
 
   if (member.retries !== undefined) {
     config = { ...config, retries: member.retries }
+  }
+
+  if (member.canWake !== undefined) {
+    config = { ...config, canWake: [...new Set(member.canWake)] }
   }
 
   return config
@@ -131,6 +142,14 @@ export function swarmMembersError(
       !(Number.isInteger(member.retries) && member.retries >= 0)
     ) {
       return `Swarm member "${member.name}" has retries that are not a whole number`
+    }
+
+    if (member.canWake !== undefined) {
+      for (const target of member.canWake) {
+        if (!MEMBER_NAME.test(target)) {
+          return `Swarm member "${member.name}" has invalid canWake target "${target}"`
+        }
+      }
     }
   }
 

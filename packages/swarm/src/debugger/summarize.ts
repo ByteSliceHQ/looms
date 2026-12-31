@@ -103,6 +103,8 @@ export function summarizeSwarmEvent(event: DebuggerEvent): EventSummary | undefi
 
     case 'swarm.messages.read':
       return { title: 'read messages', detail: count(payload.messages, 'message') }
+    case 'swarm.channels.listed':
+      return { title: 'listed channels', detail: count(payload.channels, 'channel') }
     case 'swarm.attachments.viewed':
       return { title: 'viewed attachments', detail: count(payload.attachments, 'file') }
     case 'swarm.task.created':

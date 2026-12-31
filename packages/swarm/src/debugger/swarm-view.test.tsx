@@ -75,6 +75,85 @@ describe('SwarmPanels', () => {
     expect(html).toContain('aria-label="Timeline"')
     expect(html).not.toContain('No board events yet')
   })
+
+  test('renders the communication map pane and replay button', () => {
+    const html = render('map')
+
+    expect(html).toContain('aria-label="Map"')
+    expect(html).toContain('Swarm communication map')
+    expect(html).toContain('Replay')
+    expect(html).toContain('#support')
+  })
+
+  test('renders channel physics badges, reactions, wake tags, and replyTo linkage', () => {
+    const rich = applyEvents(emptyBoard, 'ops', [
+      {
+        cursor: 'c1',
+        type: 'message.posted',
+        at: 1_000,
+        by: 'concierge',
+        message: {
+          id: 'msg_1',
+          channel: 'facts',
+          text: 'Winter rate is $450/night',
+          by: 'concierge',
+          byKind: 'member',
+          re: null,
+          slug: 'rates',
+          summary: 'Seasonal rates',
+          revision: 2,
+          threadStatus: 'waiting_on_human',
+          peerHops: 2,
+          mentions: ['rate-keeper'],
+          wake: ['rate-keeper'],
+          labels: {},
+          reactions: { ack: ['owner'] },
+          attachments: [
+            {
+              id: 'att_1',
+              mediaType: 'text/plain',
+              name: 'sheet.csv',
+              preview: 'month,rate\ndec,450',
+            },
+          ],
+          createdAt: 1_000,
+        },
+      },
+      {
+        cursor: 'c2',
+        type: 'message.posted',
+        at: 2_000,
+        by: 'owner',
+        message: {
+          id: 'msg_2',
+          channel: 'facts',
+          text: 'Looks right',
+          by: 'owner',
+          byKind: 'person',
+          re: 'msg_1',
+          replyTo: 'msg_1',
+          replyToBy: 'concierge',
+          mentions: [],
+          wake: [],
+          labels: {},
+          attachments: [],
+          createdAt: 2_000,
+        },
+      },
+    ])
+
+    const html = renderToStaticMarkup(
+      <SwarmPanels status={recorded.status} board={rich} initialPane="threads" />,
+    )
+
+    expect(html).toContain('/rates rev 2')
+    expect(html).toContain('Seasonal rates')
+    expect(html).toContain('waiting_on_human')
+    expect(html).toContain('hops 2')
+    expect(html).toContain('woke @rate-keeper')
+    expect(html).toContain('ack · 1')
+    expect(html).toContain('sheet.csv')
+  })
 })
 
 describe('SwarmPanels with a board read live', () => {

@@ -54,6 +54,7 @@ const PullInputSchema = Schema.Struct({
 const OtherMemberSchema = Schema.Struct({
   name: Schema.String,
   description: Schema.optional(Schema.String),
+  canWake: Schema.optional(Schema.Array(Schema.String)),
 })
 
 const ActivateInputSchema = Schema.Struct({
@@ -202,7 +203,10 @@ export const activateEffect = swarmModule.effect({
         promptMembers = definition.members
       }
 
-      const knowledgeChannels = channels.filter((channel) => channel.mode === 'knowledge')
+      const knowledgeChannels = channels.filter(
+        (channel) => channel.mode === 'knowledge' && channel.archived !== true,
+      )
+
       const knowledgeDocs: BoardMessage[] = []
 
       if (knowledgeChannels.length > 0) {
@@ -282,6 +286,7 @@ export const activateEffect = swarmModule.effect({
             events: input.events.length,
             at: now,
             generation,
+            cursors: input.events.map((event) => event.cursor),
           },
           { threadId: ctx.threadId },
         ),
@@ -357,9 +362,17 @@ export const ReadArgsSchema = Schema.Struct({
   slug: Schema.optional(Schema.String),
   threadStatus: Schema.optional(ThreadStatusSchema),
   rootsOnly: Schema.optional(Schema.Boolean),
+  /** Case-insensitive text search across message text, summary, and slug. */
+  search: Schema.optional(Schema.String),
+  /** Only messages created at or after this epoch ms timestamp. */
+  since: Schema.optional(Schema.Finite),
+  /** Only messages created before this epoch ms timestamp. */
+  before: Schema.optional(Schema.Finite),
   after: Schema.optional(Schema.String),
   limit: Schema.optional(Schema.Finite),
 })
+
+export const ChannelsArgsSchema = Schema.Struct({})
 
 export const LabelArgsSchema = Schema.Struct({
   message: Schema.String,
@@ -664,6 +677,9 @@ export const readEffect = swarmModule.effect({
             slug: input.slug,
             threadStatus: input.threadStatus,
             rootsOnly: input.rootsOnly,
+            search: input.search,
+            since: input.since,
+            before: input.before,
             after: input.after,
             limit: input.limit,
           }),
@@ -672,6 +688,31 @@ export const readEffect = swarmModule.effect({
         return swarmModule.input(
           'messages.read',
           { callId: input.callId, board: input.board, messages },
+          { threadId: ctx.threadId },
+        )
+      }),
+    ),
+})
+
+export const channelsEffect = swarmModule.effect({
+  type: 'swarm.channels',
+  placement: 'local',
+  input: Schema.Struct({ ...CallerFields, ...ChannelsArgsSchema.fields }),
+  retry: RETRY,
+  execute: (input, ctx) =>
+    answered(
+      input,
+      ctx.threadId,
+      Effect.gen(function* () {
+        const boards = yield* BoardsTag
+
+        const channels = yield* boards.call(input.board, ctx, (board) =>
+          board.channelSummaries ? board.channelSummaries() : Promise.resolve([]),
+        )
+
+        return swarmModule.input(
+          'channels.listed',
+          { callId: input.callId, board: input.board, channels },
           { threadId: ctx.threadId },
         )
       }),

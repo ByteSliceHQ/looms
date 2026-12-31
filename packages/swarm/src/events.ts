@@ -4,6 +4,7 @@ import { AttachmentSchema } from '@looms/agent'
 import { defineEventCatalog } from '@looms/core'
 
 import {
+  BoardChannelSummarySchema,
   BoardEventSchema,
   BoardMessageSchema,
   BoardTaskSchema,
@@ -47,6 +48,8 @@ export const MemberActivatedPayloadSchema = Schema.Struct({
   at: Schema.Finite,
   /** The swarm generation that woke the member. Absent means the first. */
   generation: Schema.optional(Schema.Finite),
+  /** Board event cursors that triggered this activation, for provenance views. */
+  cursors: Schema.optional(Schema.Array(Schema.String)),
 })
 
 export const SwarmRestartedPayloadSchema = Schema.Struct({
@@ -100,6 +103,10 @@ export const swarmCatalog = defineEventCatalog('swarm', {
   'message.reacted': Schema.Struct({ ...CallFields, message: BoardMessageSchema }),
   'thread.status_changed': Schema.Struct({ ...CallFields, message: BoardMessageSchema }),
   'messages.read': Schema.Struct({ ...CallFields, messages: Schema.Array(BoardMessageSchema) }),
+  'channels.listed': Schema.Struct({
+    ...CallFields,
+    channels: Schema.Array(BoardChannelSummarySchema),
+  }),
   /**
    * The files on one message. `attachments` is at the top of the payload so that an agent's
    * tool result shows them to the model.

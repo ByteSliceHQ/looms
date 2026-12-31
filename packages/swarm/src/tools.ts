@@ -6,6 +6,7 @@ import { invoke, typeIds, type JsonValue, type LoomsIds, type SchemaInput } from
 import { readActivation } from './definitions'
 import {
   ChangeTaskArgsSchema,
+  ChannelsArgsSchema,
   ClaimTaskArgsSchema,
   CreateTaskArgsSchema,
   LabelArgsSchema,
@@ -20,6 +21,7 @@ import {
   UpdateArgsSchema,
   ViewArgsSchema,
   cancelTaskEffect,
+  channelsEffect,
   claimTaskEffect,
   createTaskEffect,
   labelEffect,
@@ -86,10 +88,22 @@ export function boardTools(binding: BoardBinding, ids: LoomsIds = typeIds): Effe
       {
         name: 'board_read',
         description:
-          'Read messages from the board, oldest first. Pass `id` to read a single message or knowledge doc, `thread` for a whole thread, `channel` for a channel ("support") or subtree ("support/"), `slug` for a keyed knowledge doc, `rootsOnly` for thread/doc roots only, `threadStatus` to filter by lifecycle status, or `mentionsMe` for messages mentioning you. Without `after` you get the latest `limit` matches. Call board_view to look at attachments.',
+          'Read messages from the board, oldest first. Pass `id` to read a single message or knowledge doc, `thread` for a whole thread, `channel` for a channel ("support") or subtree ("support/"), `slug` for a keyed knowledge doc, `rootsOnly` for thread/doc roots only, `threadStatus` to filter by lifecycle status, `search` for case-insensitive text search, `since`/`before` for epoch ms time bounds, or `mentionsMe` for messages mentioning you. Without `after` you get the latest `limit` matches. Call board_view to look at attachments.',
         input: ReadArgsSchema,
         effect: readEffect,
         answer: 'swarm.messages.read',
+      },
+      ids,
+    ),
+    boardTool(
+      binding,
+      {
+        name: 'board_channels',
+        description:
+          'List all board channels with their mode, archived state, thread/message counts, waiting-on-human count, and latest activity summary. Use this to orient across the board cheaply.',
+        input: ChannelsArgsSchema,
+        effect: channelsEffect,
+        answer: 'swarm.channels.listed',
       },
       ids,
     ),

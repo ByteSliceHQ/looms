@@ -85,6 +85,15 @@ const checks = {
 
     expect(second.re === root.id, 'a reply to a reply must attach to the root')
     expect(second.channel === 'ops', 'a reply must take the channel of its thread')
+
+    if (second.replyTo !== undefined) {
+      expect(second.replyTo === first.id, 'replyTo must name the specific message answered')
+    }
+
+    if (second.replyToBy !== undefined) {
+      expect(second.replyToBy === 'bo', 'replyToBy must name the author of the message answered')
+    }
+
     expect(thread.map((item) => item.text).join(',') === 'root,one,two', 'thread order is wrong')
     await refused(board.reply({ by: 'bo', to: 'missing', text: 'x' }), 'message_not_found')
   },
@@ -112,6 +121,74 @@ const checks = {
 
     expect(latest.map((item) => item.text).join(',') === '2,3', 'limit must keep the latest')
     expect(after.map((item) => item.text).join(',') === '2', 'after must page forward')
+  },
+
+  'messages filter by search text and since/before time bounds': async (board, advance) => {
+    const first = await board.post({ by: 'ada', channel: 'ops', text: 'Invoice #402 overdue' })
+
+    advance(1_000)
+
+    const second = await board.post({
+      by: 'bo',
+      channel: 'ops',
+      text: 'Reset staging database',
+    })
+
+    advance(1_000)
+
+    const third = await board.post({
+      by: 'cy',
+      channel: 'billing',
+      text: 'Paid invoice #402 via ACH',
+    })
+
+    const found = await board.messages({ search: 'INVOICE #402' })
+    const window = await board.messages({ since: second.createdAt, before: third.createdAt })
+
+    expect(
+      found.map((item) => item.id).join(',') === `${first.id},${third.id}`,
+      'search must match text case-insensitively in order',
+    )
+
+    expect(
+      window.map((item) => item.id).join(',') === second.id,
+      'since (inclusive) and before (exclusive) must bound createdAt',
+    )
+  },
+
+  'channelSummaries reports per-channel counts and latest activity when supported': async (
+    board,
+    advance,
+  ) => {
+    if (!board.channelSummaries) {
+      return
+    }
+
+    const root = await board.post({ by: 'ada', channel: 'ops', text: 'Deploy started' })
+
+    advance(1_000)
+    await board.reply({ by: 'bo', to: root.id, text: 'Deploy green' })
+    advance(1_000)
+    await board.post({ by: 'cy', channel: 'billing', text: 'Renewal due' })
+
+    const summaries = await board.channelSummaries()
+    const ops = summaries.find((item) => item.channel === 'ops')
+    const billing = summaries.find((item) => item.channel === 'billing')
+
+    expect(
+      summaries[0]?.channel === 'billing',
+      'channelSummaries must order most recently active first',
+    )
+
+    expect(
+      ops?.threads === 1 && ops?.messages === 2 && ops?.lastBy === 'bo',
+      'channelSummaries counts or lastBy mismatch for ops',
+    )
+
+    expect(
+      billing?.threads === 1 && billing?.messages === 1 && billing?.lastBy === 'cy',
+      'channelSummaries counts or lastBy mismatch for billing',
+    )
   },
 
   'attachments are read back with their message': async (board) => {
@@ -180,9 +257,11 @@ const checks = {
     const reply = await board.reply({ by: 'bo', to: root.id, text: 'reply' })
     const one = await board.messages({ id: reply.id })
     const none = await board.messages({ id: 'missing' })
+    const zero = await board.messages({ limit: 0 })
 
     expect(one.length === 1 && one[0]?.text === 'reply', 'a reply was not read by its id')
     expect(none.length === 0, 'an unknown id must match nothing')
+    expect(zero.length === 0, 'limit: 0 must return an empty array')
   },
 
   'labels compare and set': async (board) => {
@@ -444,6 +523,7 @@ export const CONFORMANCE_CHANNELS: readonly ChannelConfig[] = [
   { name: 'needs-owner', mode: 'human_only', description: 'Escalations' },
   { name: 'inquiries', mode: 'threads', maxPeerHops: 2, maxWake: 1 },
   { name: 'activity', mode: 'log', description: 'Operational ledger' },
+  { name: 'legacy', mode: 'threads', description: 'Frozen legacy channel', archived: true },
 ]
 
 const channelPhysicsChecks = {
@@ -689,6 +769,31 @@ const channelPhysicsChecks = {
     })
 
     expect(unReacted.reactions?.ack === undefined, 'reaction was not removed')
+  },
+
+  'archived channels refuse writes and tasks while reporting archived in summaries': async (
+    board,
+  ) => {
+    await refused(
+      board.post({ by: 'owner', byKind: 'person', channel: 'legacy', text: 'too late' }),
+      'channel_archived',
+    )
+
+    await refused(
+      board.createTask({ by: 'concierge', channel: 'legacy', text: 'cannot queue' }),
+      'channel_archived',
+    )
+
+    const existing = await board.messages({ channel: 'legacy' })
+
+    expect(existing.length === 0, 'archived channel reads must still succeed')
+
+    if (board.channelSummaries) {
+      const summaries = await board.channelSummaries()
+      const legacy = summaries.find((item) => item.channel === 'legacy')
+
+      expect(legacy?.archived === true, 'channelSummaries must flag archived channels')
+    }
   },
 } satisfies { readonly [name: string]: (board: MessageBoard) => Promise<void> }
 
